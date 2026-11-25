@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "techspawn.notes",
+  "name": "Notes",
+  "version": "1.0.0",
+  "author": "Techspawn",
+  "license": "MIT",
+  "description": "Encrypted notes in the bar for the things you copy every day: text, links, emails, passwords, logins and code snippets. Click to copy; passwords stay out of clipboard history and clear themselves.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Notes",
+    "description": "Save and copy text, links, emails and passwords",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": { "clearSeconds": 45, "notify": true },
+    "schema": [
+      { "key": "clearSeconds", "type": "integer", "label": "Clear copied passwords after (seconds, 0 = never)", "min": 0, "max": 600, "step": 5, "defaultValue": 45 },
+      { "key": "notify", "type": "boolean", "label": "Notify when something is copied", "defaultValue": true }
+    ]
+  }
+}

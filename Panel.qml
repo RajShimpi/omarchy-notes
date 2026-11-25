@@ -1,0 +1,943 @@
+import QtQuick
+import QtQuick.Controls as QQC
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+// Notes: the text, links, emails, passwords, logins and snippets you copy
+// every day. Click (or Enter) copies, Shift+Enter types it into the focused
+// window. scripts/notes keeps them AES-encrypted in
+// ~/.local/share/omarchy-notes/vault.enc with the key in the login keyring;
+// secret values never reach this panel except when you reveal or edit one.
+Panel {
+  id: root
+  moduleName: "techspawn.notes"
+  ipcTarget: "techspawn.notes"
+  manageIpc: true
+
+  readonly property string helper: Qt.resolvedUrl("scripts/notes").toString().replace(/^file:\/\//, "")
+  readonly property int clearSeconds: Math.max(0, Number(setting("clearSeconds", 45)) || 0)
+  readonly property bool notifyOnCopy: setting("notify", true) !== false
+  readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
+  readonly property color dim: Qt.darker(root.fg, 1.6)
+  readonly property string font: root.bar ? root.bar.fontFamily : Style.font.family
+  readonly property string mask: "••••••••••"
+
+  readonly property var kinds: [
+    { value: "text", label: "Text", icon: "󰎞" },
+    { value: "link", label: "Link", icon: "󰌹" },
+    { value: "email", label: "Email", icon: "󰇮" },
+    { value: "password", label: "Password", icon: "󰌋" },
+    { value: "login", label: "Login", icon: "󰀋" },
+    { value: "code", label: "Code", icon: "󰅴" }
+  ]
+
+  property var items: []
+  property bool loaded: false
+  property bool refreshAgain: false
+  property string error: ""
+  property string query: ""
+  property string filter: "all"
+  property int cursor: 0
+  property string focusId: ""
+  property string revealId: ""
+  property string revealText: ""
+
+  // Form state; the field texts live in the fields themselves.
+  property bool editing: false
+  property string formId: ""
+  property string formType: "text"
+  property bool formSecret: false
+  property bool formPinned: false
+  property bool typeTouched: false
+  property bool showSecret: false
+  property bool confirmDelete: false
+  readonly property bool secretType: formType === "password" || formType === "login"
+
+  function kind(t) {
+    for (var i = 0; i < kinds.length; i++) if (kinds[i].value === t) return kinds[i]
+    return kinds[0]
+  }
+
+  function count(t) {
+    return t === "all" ? items.length : items.filter(function(it) { return it.type === t }).length
+  }
+
+  readonly property var rows: {
+    var q = query.trim().toLowerCase()
+    var f = filter
+    var out = items.filter(function(it) {
+      if (f !== "all" && it.type !== f) return false
+      if (q === "") return true
+      var hay = [it.title, it.user, it.url, it.group, it.preview, it.type].join(" ").toLowerCase()
+      return q.split(/\s+/).every(function(w) { return hay.indexOf(w) >= 0 })
+    })
+    out.sort(function(a, b) {
+      if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1
+      return (b.used || b.updated || 0) - (a.used || a.updated || 0)
+    })
+    return out
+  }
+  readonly property var hot: rows.length ? rows[Math.min(cursor, rows.length - 1)] : null
+
+  // ---------- helper calls ----------
+
+  function call(proc, args, cb) {
+    if (proc.running) return false
+    proc.cb = cb || null
+    proc.command = [root.helper].concat(args)
+    proc.running = true
+    return true
+  }
+
+  function reply(proc, text) {
+    var d
+    try { d = JSON.parse(text) } catch (e) { d = { ok: false, error: "The notes helper returned no data" } }
+    if (!d.ok && d.error !== "Cancelled") fail(d.error || "Something went wrong")
+    if (proc.cb) proc.cb(d)
+  }
+
+  function fail(msg) {
+    error = msg
+    if (!opened) Quickshell.execDetached(["omarchy-notification-send", "-g", "󰠮", "Notes", msg])
+  }
+
+  function refresh() {
+    if (!call(listProc, ["list"], function(d) {
+      if (d.ok) { root.items = d.items; root.loaded = true; root.error = "" }
+      if (root.focusId !== "") {
+        for (var i = 0; i < root.rows.length; i++) if (root.rows[i].id === root.focusId) root.cursor = i
+        root.focusId = ""
+      }
+      if (root.refreshAgain) { root.refreshAgain = false; root.refresh() }
+    })) refreshAgain = true
+  }
+
+  function notify(title, body) {
+    if (notifyOnCopy) Quickshell.execDetached(["omarchy-notification-send", "-g", "󰆏", title, body])
+  }
+
+  function urlOf(it) {
+    var u = it.type === "login" ? (it.url || "") : it.type === "link" ? (it.value || "") : ""
+    if (u === "") return ""
+    return /^[a-z][a-z0-9+.-]*:/i.test(u) ? u : "https://" + u
+  }
+
+  function copy(it, field) {
+    if (!it) return
+    field = field || (it.hasValue ? "value" : "user")
+    call(actProc, ["copy", it.id, field, String(root.clearSeconds)], function(d) {
+      if (!d.ok) return
+      var what = field === "user" ? "Username copied" : it.type === "login" || it.type === "password" ? "Password copied" : d.secret ? "Secret copied" : "Copied"
+      root.notify(what, it.title + (d.clear ? " · clears in " + d.clear + " s" : ""))
+      root.close()
+    })
+  }
+
+  function typeIt(it, field) {
+    if (!it) return
+    root.close()
+    call(actProc, ["type", it.id, field || (it.hasValue ? "value" : "user")])
+  }
+
+  function openUrl(it) {
+    var u = it ? urlOf(it) : ""
+    if (u === "") return
+    Quickshell.execDetached(["xdg-open", u])
+    root.close()
+  }
+
+  function togglePin(it) {
+    if (!it) return
+    focusId = it.id
+    call(actProc, ["pin", it.id], function(d) { root.refresh() })
+  }
+
+  function reveal(it) {
+    if (!it) return
+    if (revealId === it.id) { revealId = ""; revealText = ""; return }
+    call(getProc, ["get", it.id], function(d) {
+      if (!d.ok) return
+      root.revealId = it.id
+      root.revealText = d.item.value || ""
+      revealTimer.restart()
+    })
+  }
+
+  function backup(cmd) {
+    root.close()
+    call(backupProc, [cmd], function(d) { if (d.ok) root.refresh() })
+  }
+
+  function subtitle(it) {
+    var shown = revealId === it.id ? revealText.replace(/\n/g, " ⏎ ") : mask
+    var parts = []
+    if (it.group) parts.push(it.group)
+    if (it.type === "login") {
+      if (it.user) parts.push(it.user)
+      if (it.hasValue) parts.push(shown)
+    } else parts.push(it.secret ? shown : (it.preview || ""))
+    return parts.join("  ·  ")
+  }
+
+  function actionsFor(it) {
+    var a = []
+    if (it.type === "login" && it.user) a.push({ id: "user", icon: "󰀄", tip: "Copy username (Ctrl+U)" })
+    if (it.secret && it.hasValue) a.push({ id: "reveal", icon: root.revealId === it.id ? "󰈉" : "󰈈", tip: "Show / hide (Ctrl+R)" })
+    if (urlOf(it) !== "") a.push({ id: "open", icon: "󰏌", tip: "Open (Ctrl+O)" })
+    a.push({ id: "copy", icon: "󰆏", tip: (it.type === "login" ? "Copy password" : "Copy") + " (Enter)" })
+    a.push({ id: "edit", icon: "󰏫", tip: "Edit (Ctrl+E)" })
+    return a
+  }
+
+  function act(id, it) {
+    if (id === "user") copy(it, "user")
+    else if (id === "reveal") reveal(it)
+    else if (id === "open") openUrl(it)
+    else if (id === "copy") copy(it)
+    else if (id === "edit") openForm(it)
+  }
+
+  function cycleFilter(step) {
+    var order = ["all"].concat(kinds.map(function(k) { return k.value }))
+    filter = order[(order.indexOf(filter) + step + order.length) % order.length]
+    cursor = 0
+  }
+
+  // ---------- form ----------
+
+  function focusLater(item) { Qt.callLater(function() { item.forceActiveFocus() }) }
+
+  function valueNow() { return secretType ? passField.text : valueArea.text }
+
+  function setFields(it) {
+    typeTouched = true  // filling the fields is not the user typing
+    formType = it.type || "text"
+    formSecret = !!it.secret
+    formPinned = !!it.pinned
+    titleField.text = it.title || ""
+    userField.text = it.user || ""
+    urlField.text = it.url || ""
+    groupField.text = it.group || ""
+    valueArea.text = it.value || ""
+    passField.text = it.value || ""
+  }
+
+  function openForm(it) {
+    error = ""
+    confirmDelete = false
+    showSecret = false
+    if (!it) {
+      formId = ""
+      setFields({ type: filter !== "all" ? filter : "text" })
+      typeTouched = filter !== "all"
+      editing = true
+      focusLater(titleField)
+      return
+    }
+    call(getProc, ["get", it.id], function(d) {
+      if (!d.ok) return
+      root.formId = d.item.id
+      root.setFields(d.item)
+      root.editing = true
+      root.focusLater(titleField)
+    })
+  }
+
+  function setFormType(t) {
+    var v = valueNow()
+    typeTouched = true
+    formType = t
+    valueArea.text = v
+    passField.text = v
+  }
+
+  // A new note guesses link / email from what was pasted until a type is picked.
+  function autoType() {
+    if (typeTouched || formId !== "" || ["text", "link", "email"].indexOf(formType) < 0) return
+    var v = valueArea.text.trim()
+    formType = /^(https?:\/\/|www\.)\S+$/i.test(v) ? "link" : /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) ? "email" : "text"
+  }
+
+  function closeForm() {
+    editing = false
+    setFields({})  // drop secrets from the fields
+    focusLater(search)
+  }
+
+  function save() {
+    if (saveProc.running) return
+    var v = valueNow()
+    if (v === "" && !(formType === "login" && userField.text.trim() !== "")) {
+      error = "Add the " + (secretType ? "password" : formType === "link" ? "link" : formType === "email" ? "email address" : "text") + " first"
+      focusLater(secretType ? passField : valueArea)
+      return
+    }
+    error = ""
+    saveProc.payload = JSON.stringify({
+      id: formId, type: formType, title: titleField.text, user: userField.text, url: urlField.text,
+      group: groupField.text, value: v, secret: formSecret, pinned: formPinned
+    })
+    saveProc.cb = afterSave
+    saveProc.stdinEnabled = true
+    saveProc.command = [root.helper, "save"]
+    saveProc.running = true
+  }
+
+  function afterSave(d) {
+    if (!d.ok) return
+    focusId = d.id
+    closeForm()
+    refresh()
+  }
+
+  function removeNote() {
+    if (!confirmDelete) { confirmDelete = true; return }
+    call(actProc, ["delete", formId], function(d) {
+      if (!d.ok) return
+      root.closeForm()
+      root.refresh()
+    })
+  }
+
+  // Esc goes back, Ctrl+S saves anywhere, Enter saves from a single-line field
+  // (or moves on to the value while it is still empty).
+  function formKey(e, multiline) {
+    var ctrl = e.modifiers & Qt.ControlModifier
+    var enter = e.key === Qt.Key_Return || e.key === Qt.Key_Enter
+    if (e.key === Qt.Key_Escape) { closeForm(); e.accepted = true }
+    else if (ctrl && e.key === Qt.Key_S) { save(); e.accepted = true }
+    else if (enter && (ctrl || !multiline || formType === "link" || formType === "email")) {
+      if (!ctrl && !multiline && valueNow() === "" && !(formType === "login" && userField.text !== "")) {
+        var next = (formType === "login" && userField.text === "") ? userField : (secretType ? passField : valueArea)
+        focusLater(next.activeFocus ? next.nextItemInFocusChain(true) : next)
+      } else save()
+      e.accepted = true
+    }
+  }
+
+  onOpenedChanged: {
+    if (opened) {
+      refresh()
+      if (!editing) { search.text = ""; query = ""; cursor = 0 }
+    } else {
+      revealId = ""
+      revealText = ""
+      confirmDelete = false
+    }
+  }
+  onQueryChanged: cursor = 0
+  onFilterChanged: cursor = 0
+
+  // qs ipc call techspawn.notes-add add <type>   (type "" = text), for a keybinding.
+  IpcHandler {
+    target: "techspawn.notes-add"
+    function add(type: string): void {
+      root.filter = root.kinds.some(function(k) { return k.value === type }) ? type : "all"
+      root.openForm(null)
+      root.open()
+    }
+  }
+
+  // A draft survives closing the panel (to go copy something), but not for long:
+  // after a few minutes it is dropped, along with any password typed into it.
+  Timer {
+    interval: 300000
+    running: root.editing && !root.opened
+    onTriggered: root.closeForm()
+  }
+
+  Timer {
+    id: revealTimer
+    interval: 15000
+    onTriggered: { root.revealId = ""; root.revealText = "" }
+  }
+
+  Process {
+    id: listProc
+    property var cb: null
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.reply(listProc, text) }
+  }
+  Process {
+    id: getProc
+    property var cb: null
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.reply(getProc, text) }
+  }
+  Process {
+    id: actProc
+    property var cb: null
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.reply(actProc, text) }
+  }
+  Process {
+    id: backupProc
+    property var cb: null
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.reply(backupProc, text) }
+  }
+  // The note goes in on stdin, never in argv, so a password doesn't show in ps.
+  Process {
+    id: saveProc
+    property string payload: ""
+    property var cb: null
+    onStarted: {
+      write(saveProc.payload)
+      saveProc.stdinEnabled = false
+      saveProc.payload = ""
+    }
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.reply(saveProc, text) }
+  }
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  BarIconButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: "󰠮"
+    tooltipText: root.loaded ? "Notes · " + root.items.length + " saved" : "Notes"
+    onPressed: function(b) { root.toggle() }
+  }
+
+  KeyboardPanel {
+    id: panel
+    anchorItem: button
+    owner: root
+    bar: root.bar
+    open: root.opened
+    focusTarget: root.editing ? titleField : search
+    contentWidth: panel.fittedContentWidth(Style.space(500))
+    contentHeight: panel.fittedContentHeight(root.editing ? form.implicitHeight : listView.implicitHeight)
+
+    // ================= list =================
+    Column {
+      id: listView
+      visible: !root.editing
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.top: parent.top
+      spacing: Style.space(10)
+
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+
+        TextField {
+          id: search
+          width: parent.width - addButton.width - parent.spacing
+          placeholderText: "Search notes…"
+          foreground: root.fg
+          font.family: root.font
+          onTextChanged: root.query = text
+          Keys.onPressed: function(e) {
+            var n = root.rows.length
+            var ctrl = e.modifiers & Qt.ControlModifier
+            if (e.key === Qt.Key_Escape) { if (search.text !== "") search.text = ""; else root.close(); e.accepted = true }
+            else if (e.key === Qt.Key_Down || (ctrl && e.key === Qt.Key_J)) { if (n) root.cursor = (root.cursor + 1) % n; e.accepted = true }
+            else if (e.key === Qt.Key_Up || (ctrl && e.key === Qt.Key_K)) { if (n) root.cursor = (root.cursor - 1 + n) % n; e.accepted = true }
+            else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) { if (e.modifiers & Qt.ShiftModifier) root.typeIt(root.hot); else root.copy(root.hot); e.accepted = true }
+            else if (ctrl && e.key === Qt.Key_C && search.selectedText === "") { root.copy(root.hot); e.accepted = true }
+            else if (ctrl && e.key === Qt.Key_U) { if (root.hot && root.hot.user) root.copy(root.hot, "user"); e.accepted = true }
+            else if (ctrl && e.key === Qt.Key_E) { if (root.hot) root.openForm(root.hot); e.accepted = true }
+            else if (ctrl && e.key === Qt.Key_N) { root.openForm(null); e.accepted = true }
+            else if (ctrl && e.key === Qt.Key_O) { root.openUrl(root.hot); e.accepted = true }
+            else if (ctrl && e.key === Qt.Key_P) { root.togglePin(root.hot); e.accepted = true }
+            else if (ctrl && e.key === Qt.Key_R) { root.reveal(root.hot); e.accepted = true }
+            else if (ctrl && e.key === Qt.Key_Left) { root.cycleFilter(-1); e.accepted = true }
+            else if (ctrl && e.key === Qt.Key_Right) { root.cycleFilter(1); e.accepted = true }
+            else if (e.key === Qt.Key_Tab || e.key === Qt.Key_Backtab) { root.switchPanel(e.key === Qt.Key_Backtab || (e.modifiers & Qt.ShiftModifier) ? -1 : 1); e.accepted = true }
+          }
+        }
+
+        Button {
+          id: addButton
+          height: search.height
+          iconText: "󰐕"
+          text: "New"
+          fontSize: Style.font.bodySmall
+          foreground: root.fg
+          fontFamily: root.font
+          bordered: true
+          tooltipText: "New note (Ctrl+N)"
+          onClicked: root.openForm(null)
+        }
+      }
+
+      ButtonGroup {
+        visible: root.items.length > 0
+        focusable: false
+        foreground: root.fg
+        fontFamily: root.font
+        fontSize: Style.font.bodySmall
+        spacing: Style.space(4)
+        value: root.filter
+        options: [{ value: "all", label: "All " + root.count("all"), tooltip: "Ctrl+← / Ctrl+→ switch filter" }].concat(root.kinds.map(function(k) {
+          return { value: k.value, icon: k.icon, label: String(root.count(k.value)), tooltip: k.label + "s" }
+        }))
+        onChanged: function(v) { root.filter = v; root.focusLater(search) }
+      }
+
+      Text {
+        visible: root.error !== ""
+        width: parent.width
+        wrapMode: Text.Wrap
+        text: root.error
+        color: "#e5484d"
+        font.family: root.font
+        font.pixelSize: Style.font.bodySmall
+      }
+
+      Flickable {
+        id: list
+        visible: root.items.length > 0
+        width: parent.width
+        height: Math.min(listCol.implicitHeight, Style.space(430))
+        contentHeight: listCol.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+
+        Column {
+          id: listCol
+          width: list.width
+          spacing: Style.space(2)
+
+          Repeater {
+            model: root.rows
+
+            delegate: Rectangle {
+              id: row
+              required property var modelData
+              required property int index
+              readonly property bool hot: root.cursor === index
+              width: listCol.width
+              height: Style.space(44)
+              radius: Style.cornerRadius
+              color: hot ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.18) : "transparent"
+              border.width: hot ? 1 : 0
+              border.color: Commons.Color.accent
+
+              onHotChanged: if (hot) {
+                if (y < list.contentY) list.contentY = y
+                else if (y + height > list.contentY + list.height) list.contentY = y + height - list.height
+              }
+
+              MouseArea {
+                anchors.fill: parent
+                hoverEnabled: true
+                acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+                cursorShape: Qt.PointingHandCursor
+                onEntered: root.cursor = row.index
+                onClicked: function(m) {
+                  if (m.button === Qt.RightButton) root.openForm(row.modelData)
+                  else if (m.button === Qt.MiddleButton) root.togglePin(row.modelData)
+                  else if (m.modifiers & Qt.ShiftModifier) root.typeIt(row.modelData)
+                  else root.copy(row.modelData)
+                }
+              }
+
+              Text {
+                id: kindIcon
+                anchors.left: parent.left
+                anchors.leftMargin: Style.space(10)
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(20)
+                text: root.kind(row.modelData.type).icon
+                color: row.modelData.secret ? Commons.Color.accent : root.fg
+                font.family: root.font
+                font.pixelSize: Style.font.title
+              }
+
+              Column {
+                anchors.left: kindIcon.right
+                anchors.leftMargin: Style.space(8)
+                anchors.right: actions.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(1)
+
+                Text {
+                  width: parent.width
+                  text: (row.modelData.pinned ? "󰐃 " : "") + row.modelData.title
+                  color: root.fg
+                  font.family: root.font
+                  font.pixelSize: Style.font.bodySmall
+                  font.bold: true
+                  elide: Text.ElideRight
+                }
+                Text {
+                  width: parent.width
+                  text: root.subtitle(row.modelData)
+                  color: root.revealId === row.modelData.id ? Commons.Color.accent : root.dim
+                  font.family: root.font
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                  maximumLineCount: 1
+                }
+              }
+
+              Row {
+                id: actions
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(10)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(10)
+
+                Repeater {
+                  model: root.actionsFor(row.modelData)
+
+                  delegate: Text {
+                    id: actIcon
+                    required property var modelData
+                    text: modelData.icon
+                    color: actArea.containsMouse ? Commons.Color.accent : (row.hot ? root.fg : root.dim)
+                    font.family: root.font
+                    font.pixelSize: Style.font.body
+
+                    MouseArea {
+                      id: actArea
+                      anchors.fill: parent
+                      anchors.margins: -5
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onEntered: root.cursor = row.index
+                      onClicked: root.act(actIcon.modelData.id, row.modelData)
+                    }
+                    PanelToolTip {
+                      visible: actArea.containsMouse
+                      text: actIcon.modelData.tip
+                      fontFamily: root.font
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          Text {
+            visible: root.rows.length === 0
+            width: parent.width
+            topPadding: Style.space(10)
+            bottomPadding: Style.space(10)
+            horizontalAlignment: Text.AlignHCenter
+            text: root.query !== "" ? "Nothing matches “" + root.query + "”" : "No " + root.kind(root.filter).label.toLowerCase() + " notes yet"
+            color: root.dim
+            font.family: root.font
+            font.pixelSize: Style.font.bodySmall
+          }
+        }
+      }
+
+      // First run
+      Column {
+        visible: root.loaded && root.items.length === 0
+        width: parent.width
+        spacing: Style.space(10)
+        topPadding: Style.space(6)
+        bottomPadding: Style.space(6)
+
+        Text {
+          anchors.horizontalCenter: parent.horizontalCenter
+          text: "󰠮"
+          color: root.dim
+          font.family: root.font
+          font.pixelSize: Style.font.displayLarge
+        }
+        Text {
+          width: parent.width
+          horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.Wrap
+          text: "Save the things you paste every day: links, emails, passwords, logins, replies, commands.\nClick one to copy it."
+          color: root.fg
+          font.family: root.font
+          font.pixelSize: Style.font.bodySmall
+        }
+        Text {
+          width: parent.width
+          horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.Wrap
+          text: "Stored encrypted on this computer; the key is in your login keyring."
+          color: root.dim
+          font.family: root.font
+          font.pixelSize: Style.font.caption
+        }
+      }
+
+      PanelSeparator { width: parent.width; foreground: root.fg }
+
+      Item {
+        width: parent.width
+        implicitHeight: Math.max(hint.implicitHeight, backupRow.implicitHeight)
+
+        Text {
+          id: hint
+          anchors.left: parent.left
+          anchors.right: backupRow.left
+          anchors.rightMargin: Style.space(8)
+          anchors.verticalCenter: parent.verticalCenter
+          wrapMode: Text.Wrap
+          text: "Enter copy · ⇧Enter type · ^U user · ^R show · ^O open · ^E edit · ^P pin"
+          color: root.dim
+          font.family: root.font
+          font.pixelSize: Style.font.caption
+        }
+        Row {
+          id: backupRow
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(4)
+          Button {
+            iconText: "󰥞"
+            text: "Backup"
+            tooltipText: "Save an encrypted copy to ~/Documents (asks for a passphrase)"
+            fontSize: Style.font.bodySmall
+            foreground: root.fg
+            fontFamily: root.font
+            enabled: !backupProc.running
+            onClicked: root.backup("export")
+          }
+          Button {
+            iconText: "󰥝"
+            text: "Import"
+            tooltipText: "Import a backup or a JSON file"
+            fontSize: Style.font.bodySmall
+            foreground: root.fg
+            fontFamily: root.font
+            enabled: !backupProc.running
+            onClicked: root.backup("import")
+          }
+        }
+      }
+    }
+
+    // ================= add / edit =================
+    Column {
+      id: form
+      visible: root.editing
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.top: parent.top
+      spacing: Style.space(10)
+
+      Text {
+        text: (root.formId === "" ? "New " : "Edit ") + root.kind(root.formType).label.toLowerCase()
+        color: root.fg
+        font.family: root.font
+        font.pixelSize: Style.font.title
+        font.bold: true
+      }
+
+      ButtonGroup {
+        focusable: false
+        foreground: root.fg
+        fontFamily: root.font
+        fontSize: Style.font.bodySmall
+        spacing: Style.space(4)
+        value: root.formType
+        options: root.kinds
+        onChanged: function(v) { root.setFormType(v) }
+      }
+
+      TextField {
+        id: titleField
+        width: parent.width
+        placeholderText: "Title (optional), e.g. Odoo staging admin"
+        foreground: root.fg
+        font.family: root.font
+        Keys.onPressed: function(e) { root.formKey(e, false) }
+      }
+
+      TextField {
+        id: userField
+        visible: root.formType === "login"
+        width: parent.width
+        placeholderText: "Username or email"
+        foreground: root.fg
+        font.family: root.font
+        Keys.onPressed: function(e) { root.formKey(e, false) }
+      }
+
+      Flickable {
+        id: valueFlick
+        visible: !root.secretType
+        width: parent.width
+        height: Math.min(Math.max(valueArea.implicitHeight, Style.space(root.formType === "link" || root.formType === "email" ? 32 : 90)), Style.space(180))
+        contentWidth: width
+        contentHeight: valueArea.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+
+        QQC.TextArea.flickable: QQC.TextArea {
+          id: valueArea
+          wrapMode: TextEdit.Wrap
+          placeholderText: root.formType === "link" ? "https://…" : root.formType === "email" ? "name@example.com"
+            : root.formType === "code" ? "Command or snippet" : "Text, or paste a link / email (Ctrl+Enter saves)"
+          placeholderTextColor: root.dim
+          color: root.fg
+          font.family: root.font
+          font.pixelSize: Style.font.body
+          selectionColor: Style.selectionFillFor(root.fg, Commons.Color.accent)
+          selectedTextColor: root.fg
+          leftPadding: Style.spacing.controlPaddingX
+          rightPadding: Style.spacing.controlPaddingX
+          topPadding: Style.spacing.inputPaddingY
+          bottomPadding: Style.spacing.inputPaddingY
+          background: BorderSurface {
+            color: Style.controlFill(valueArea.activeFocus, valueArea.hovered, root.fg, Commons.Color.accent)
+            borderSpec: Border.controlSpec(valueArea.activeFocus ? "focus" : (valueArea.hovered ? "hover-cursor" : "normal"), root.fg, Commons.Color.accent)
+            radius: Style.cornerRadius
+          }
+          onTextChanged: root.autoType()
+          Keys.onPressed: function(e) {
+            if (e.key === Qt.Key_Tab || e.key === Qt.Key_Backtab) {
+              valueArea.nextItemInFocusChain(e.key === Qt.Key_Tab && !(e.modifiers & Qt.ShiftModifier)).forceActiveFocus()
+              e.accepted = true
+            } else root.formKey(e, true)
+          }
+        }
+      }
+
+      Row {
+        visible: root.secretType
+        width: parent.width
+        spacing: Style.space(6)
+
+        TextField {
+          id: passField
+          width: parent.width - eyeButton.width - genButton.width - parent.spacing * 2
+          password: !root.showSecret
+          placeholderText: "Password"
+          foreground: root.fg
+          font.family: root.font
+          Keys.onPressed: function(e) { root.formKey(e, false) }
+        }
+        Button {
+          id: eyeButton
+          height: passField.height
+          iconText: root.showSecret ? "󰈉" : "󰈈"
+          tooltipText: root.showSecret ? "Hide" : "Show"
+          foreground: root.fg
+          fontFamily: root.font
+          bordered: true
+          onClicked: root.showSecret = !root.showSecret
+        }
+        Button {
+          id: genButton
+          height: passField.height
+          iconText: "󰇎"
+          text: "Generate"
+          fontSize: Style.font.bodySmall
+          tooltipText: "Make a strong random password"
+          foreground: root.fg
+          fontFamily: root.font
+          bordered: true
+          enabled: !actProc.running
+          onClicked: root.call(actProc, ["gen", "20"], function(d) {
+            if (!d.ok) return
+            passField.text = d.password
+            root.showSecret = true
+          })
+        }
+      }
+
+      TextField {
+        id: urlField
+        visible: root.formType === "login"
+        width: parent.width
+        placeholderText: "Website (optional)"
+        foreground: root.fg
+        font.family: root.font
+        Keys.onPressed: function(e) { root.formKey(e, false) }
+      }
+
+      TextField {
+        id: groupField
+        width: parent.width
+        placeholderText: "Group (optional), e.g. Odoo, Shopify, client name"
+        foreground: root.fg
+        font.family: root.font
+        Keys.onPressed: function(e) { root.formKey(e, false) }
+      }
+
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Toggle {
+          id: secretToggle
+          visible: !root.secretType
+          width: (parent.width - parent.spacing) / 2
+          label: "Secret"
+          description: "Masked, kept out of clipboard history"
+          checked: root.formSecret
+          foreground: root.fg
+          fontFamily: root.font
+          titleSize: Style.font.bodySmall
+          onClicked: root.formSecret = !root.formSecret
+        }
+        Toggle {
+          width: secretToggle.visible ? (parent.width - parent.spacing) / 2 : parent.width
+          label: "Pin to top"
+          description: "Always first in the list"
+          checked: root.formPinned
+          foreground: root.fg
+          fontFamily: root.font
+          titleSize: Style.font.bodySmall
+          onClicked: root.formPinned = !root.formPinned
+        }
+      }
+
+      Text {
+        visible: root.error !== ""
+        width: parent.width
+        wrapMode: Text.Wrap
+        text: root.error
+        color: "#e5484d"
+        font.family: root.font
+        font.pixelSize: Style.font.bodySmall
+      }
+
+      Item {
+        width: parent.width
+        implicitHeight: saveButton.implicitHeight
+
+        Button {
+          visible: root.formId !== ""
+          anchors.left: parent.left
+          iconText: "󰆴"
+          text: root.confirmDelete ? "Click again to delete" : "Delete"
+          fontSize: Style.font.bodySmall
+          foreground: root.confirmDelete ? "#e5484d" : root.fg
+          fontFamily: root.font
+          bordered: root.confirmDelete
+          onClicked: root.removeNote()
+        }
+        Row {
+          anchors.right: parent.right
+          spacing: Style.space(6)
+          Button {
+            text: "Cancel"
+            tooltipText: "Esc"
+            fontSize: Style.font.bodySmall
+            foreground: root.fg
+            fontFamily: root.font
+            bordered: true
+            onClicked: root.closeForm()
+          }
+          Button {
+            id: saveButton
+            iconText: "󰄬"
+            text: saveProc.running ? "Saving…" : "Save"
+            tooltipText: "Ctrl+S"
+            fontSize: Style.font.bodySmall
+            foreground: root.fg
+            fontFamily: root.font
+            bordered: true
+            selected: true
+            onClicked: root.save()
+          }
+        }
+      }
+    }
+  }
+}
