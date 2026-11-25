@@ -9,6 +9,7 @@ passwords, logins and code snippets you copy every day.
   notes copy <id> [value|user|url] [clearSeconds]
   notes type <id> [value|user]     (types it into the focused window with wtype)
   notes gen [length]               -> {"ok", "password"}
+  notes secure                     only tightens file permissions (every command does that)
   notes export [file]              (passphrase from zenity, gpg AES256)
   notes import [file]              (.gpg from export, or a plain JSON {"items": [...]})
 
@@ -18,11 +19,11 @@ techspawn-notes). Secrets never go through argv: values travel on stdin, so
 they don't show in ps. Copied secrets are marked sensitive, which both
 clipboard histories skip, and are cleared from the clipboard after a while.
 """
-import fcntl, hashlib, hmac, json, os, re, secrets, string, subprocess, sys, time, uuid
+import fcntl, glob, hashlib, hmac, json, os, re, secrets, shutil, stat, string, subprocess, sys, time, uuid
 from contextlib import contextmanager
 
 HOME = os.path.expanduser("~")
-DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")), "omarchy-notes")
+DIR = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), "omarchy-notes")
 VAULT = os.path.join(DIR, "vault.enc")
 MAGIC = b"TSNOTES1"
 SERVICE = ["service", "techspawn-notes", "account", "vault-key"]
@@ -37,6 +38,38 @@ class VaultError(Exception):
 
 def out(obj):
     print(json.dumps(obj))
+
+
+# ---------- permissions ----------
+
+def tighten(path):
+    """Owner-only: 0700 for a folder, 0600 for a file."""
+    try:
+        mode = os.stat(path).st_mode
+        want = 0o700 if stat.S_ISDIR(mode) else 0o600 if stat.S_ISREG(mode) else None
+        if want is not None and stat.S_IMODE(mode) != want:
+            os.chmod(path, want)
+    except OSError:
+        pass  # missing, or not ours to change
+
+
+def secure():
+    """Runs before every command, so files left by older versions are tightened too."""
+    tighten(DIR)
+    try:
+        names = os.listdir(DIR)
+    except OSError:
+        names = []
+    for name in names:
+        tighten(os.path.join(DIR, name))
+    for path in glob.glob(os.path.join(glob.escape(HOME), "Documents", "omarchy-notes-*.json.gpg")):
+        tighten(path)
+
+
+def open_private(path, flags):
+    fd = os.open(path, flags | os.O_CREAT, 0o600)
+    os.fchmod(fd, 0o600)
+    return fd
 
 
 # ---------- key + crypto ----------
@@ -99,14 +132,26 @@ def write_vault(key, d):
     os.makedirs(DIR, mode=0o700, exist_ok=True)
     body = openssl(json.dumps(d, ensure_ascii=False).encode(), key, False).strip()
     tmp = VAULT + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = open_private(tmp, os.O_WRONLY | os.O_TRUNC)
     with os.fdopen(fd, "wb") as f:
         f.write(MAGIC + b"\n" + mac(key, body) + b"\n" + body + b"\n")
         f.flush()
         os.fsync(f.fileno())
     if os.path.exists(VAULT):
-        os.replace(VAULT, VAULT + ".bak")
+        backup_previous()
     os.replace(tmp, VAULT)
+
+
+def backup_previous():
+    """Keeps the previous vault as vault.enc.bak without ever leaving vault.enc missing."""
+    old = VAULT + ".bak.tmp"
+    if os.path.lexists(old):
+        os.remove(old)
+    try:
+        os.link(VAULT, old)
+    except OSError:  # a filesystem without hard links
+        shutil.copyfile(VAULT, old)
+    os.replace(old, VAULT + ".bak")
 
 
 @contextmanager
@@ -117,9 +162,11 @@ def vault(write=False):
         yield {"version": 1, "items": []}
         return
     os.makedirs(DIR, mode=0o700, exist_ok=True)
-    with open(os.path.join(DIR, ".lock"), "w") as lock:
+    tighten(DIR)
+    with os.fdopen(open_private(os.path.join(DIR, ".lock"), os.O_WRONLY), "wb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
-        key = keyring_key(create=write and not os.path.exists(VAULT))
+        # No new key while vault.enc or its backup exists: storing one would replace the old key.
+        key = keyring_key(create=write and not os.path.exists(VAULT) and not os.path.exists(VAULT + ".bak"))
         d = read_vault(key)
         yield d
         if write:
@@ -228,6 +275,8 @@ def cmd_pin(item_id):
 
 def take(item_id, field):
     """Returns (item, text, secret) and records the use."""
+    if field not in ("value", "user", "url"):
+        raise VaultError("Nothing to copy")
     with vault(write=True) as d:
         it = find(d, item_id)
         text = it.get(field) or ""
@@ -272,6 +321,8 @@ def cmd_clear(seconds):
 
 
 def cmd_type(item_id, field="value"):
+    if not shutil.which("wtype"):
+        raise VaultError("wtype is missing (pacman -S wtype)")
     it, text, _ = take(item_id, field)
     out({"ok": True, "title": it.get("title", "")})
     sys.stdout.flush()
@@ -303,7 +354,10 @@ def notify(title, body=""):
 def ask_passphrase(confirm):
     args = ["zenity", "--forms", "--title=Notes backup", "--text=Backup passphrase",
             "--add-password=Passphrase"] + (["--add-password=Repeat passphrase"] if confirm else []) + ["--separator=\n"]
-    r = subprocess.run(args, capture_output=True, text=True)
+    try:
+        r = subprocess.run(args, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise VaultError("zenity is missing (pacman -S zenity)")
     if r.returncode:
         raise VaultError("Cancelled")
     parts = r.stdout.rstrip("\n").split("\n")
@@ -319,7 +373,7 @@ def gpg(args, data, passphrase):
     os.write(w_fd, passphrase.encode())
     os.close(w_fd)
     try:
-        r = subprocess.run(["gpg", "--batch", "--yes", "--quiet", "--pinentry-mode", "loopback",
+        r = subprocess.run(["gpg", "--batch", "--yes", "--quiet", "--no-symkey-cache", "--pinentry-mode", "loopback",
                             "--passphrase-fd", str(r_fd)] + args,
                            input=data, capture_output=True, pass_fds=(r_fd,), timeout=60)
     finally:
@@ -329,54 +383,89 @@ def gpg(args, data, passphrase):
     return r.stdout
 
 
+def new_backup_path():
+    """A dated file in ~/Documents that does not replace an earlier backup."""
+    base = os.path.join(HOME, "Documents", time.strftime("omarchy-notes-%Y-%m-%d"))
+    path, n = base + ".json.gpg", 1
+    while os.path.lexists(path):
+        n += 1
+        path = f"{base}-{n}.json.gpg"
+    return path
+
+
 def cmd_export(path=""):
-    path = path or os.path.join(HOME, "Documents", time.strftime("omarchy-notes-%Y-%m-%d.json.gpg"))
+    path = os.path.abspath(path) if path else new_backup_path()
     with vault() as d:
         plain = json.dumps(d, ensure_ascii=False, indent=1).encode()
     passphrase = ask_passphrase(confirm=True)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     gpg(["--symmetric", "--cipher-algo", "AES256", "--armor", "--output", path], plain, passphrase)
     os.chmod(path, 0o600)
-    notify("Notes backup saved", path)
+    # Notification text is visible in the process list, so it names no files or notes.
+    notify("Notes backup saved", "Look in your Documents folder")
     out({"ok": True, "path": path, "count": len(d["items"])})
+
+
+def import_item(raw_it):
+    """A cleaned copy of one imported note, keeping its id and timestamps."""
+    if not isinstance(raw_it, dict):
+        raise VaultError("That file is not a notes backup")
+    it = clean(raw_it)
+    given = str(raw_it.get("id") or "")
+    if given:
+        # Ids are passed to the helper as arguments, so free text must not become one.
+        safe = re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}", given)
+        it["id"] = given if safe else hashlib.sha256(given.encode()).hexdigest()[:12]
+    for k in ("created", "updated", "used", "uses"):
+        if isinstance(raw_it.get(k), (int, float)) and raw_it[k]:
+            it[k] = int(raw_it[k])
+    return it
 
 
 def cmd_import(path=""):
     if not path:
-        r = subprocess.run(["zenity", "--file-selection", "--title=Import notes", "--filename=" + HOME + "/Documents/"],
-                           capture_output=True, text=True)
+        try:
+            r = subprocess.run(["zenity", "--file-selection", "--title=Import notes", "--filename=" + HOME + "/Documents/"],
+                               capture_output=True, text=True)
+        except FileNotFoundError:
+            raise VaultError("zenity is missing (pacman -S zenity)")
         if r.returncode:
             raise VaultError("Cancelled")
-        path = r.stdout.strip()
-    raw = open(path, "rb").read()
+        path = r.stdout.rstrip("\n")
+    with open(path, "rb") as f:
+        raw = f.read()
     if raw.lstrip()[:1] not in (b"{", b"["):
         raw = gpg(["--decrypt"], raw, ask_passphrase(confirm=False))
     incoming = json.loads(raw)
     incoming = incoming.get("items", []) if isinstance(incoming, dict) else incoming
+    if not isinstance(incoming, list):
+        raise VaultError("That file is not a notes backup")
     added = updated = 0
     with vault(write=True) as d:
         by_id = {it["id"]: i for i, it in enumerate(d["items"])}
         for raw_it in incoming:
-            if raw_it.get("id") in by_id:
-                old = d["items"][by_id[raw_it["id"]]]
-                if raw_it.get("updated", 0) > old.get("updated", 0):
-                    d["items"][by_id[raw_it["id"]]] = dict(raw_it)
+            it = import_item(raw_it)
+            if it["id"] in by_id:
+                old = d["items"][by_id[it["id"]]]
+                if (raw_it.get("updated") and it["updated"] > old.get("updated", 0)):
+                    d["items"][by_id[it["id"]]] = it
                     updated += 1
             else:
-                it = clean(raw_it)
-                for k in ("id", "created", "updated", "used", "uses"):
-                    if raw_it.get(k):
-                        it[k] = raw_it[k]
+                by_id[it["id"]] = len(d["items"])
                 d["items"].append(it)
                 added += 1
     notify("Notes imported", f"{added} added, {updated} updated")
     out({"ok": True, "added": added, "updated": updated})
 
 
+def cmd_secure():
+    out({"ok": True})
+
+
 COMMANDS = {
     "list": cmd_list, "get": cmd_get, "save": cmd_save, "delete": cmd_delete, "pin": cmd_pin,
     "copy": cmd_copy, "type": cmd_type, "gen": cmd_gen, "export": cmd_export, "import": cmd_import,
-    "_clear": cmd_clear,
+    "secure": cmd_secure, "_clear": cmd_clear,
 }
 
 
@@ -384,12 +473,16 @@ def main():
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
         print(__doc__.strip())
         sys.exit(2)
+    os.umask(0o077)  # everything this creates is for the owner only
+    secure()
     try:
         COMMANDS[sys.argv[1]](*sys.argv[2:])
     except VaultError as e:
         out({"ok": False, "error": str(e)})
     except (TypeError, ValueError, OSError, subprocess.SubprocessError) as e:
         out({"ok": False, "error": f"{type(e).__name__}: {e}"})
+    except Exception as e:  # the message could quote note contents: name the kind only
+        out({"ok": False, "error": f"Unexpected error ({type(e).__name__})"})
 
 
 if __name__ == "__main__":

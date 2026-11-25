@@ -38,6 +38,7 @@ Panel {
   property bool loaded: false
   property bool refreshAgain: false
   property string error: ""
+  property string unseenError: ""  // happened while the panel was closed
   property string query: ""
   property string filter: "all"
   property int cursor: 0
@@ -99,14 +100,18 @@ Panel {
     if (proc.cb) proc.cb(d)
   }
 
+  // Notification text shows in the process list, so it stays fixed: the
+  // details are only shown in the panel.
   function fail(msg) {
     error = msg
-    if (!opened) Quickshell.execDetached(["omarchy-notification-send", "-g", "󰠮", "Notes", msg])
+    if (opened) return
+    unseenError = msg
+    Quickshell.execDetached(["omarchy-notification-send", "-g", "󰠮", "Notes", "Something went wrong. Open Notes to see what."])
   }
 
   function refresh() {
     if (!call(listProc, ["list"], function(d) {
-      if (d.ok) { root.items = d.items; root.loaded = true; root.error = "" }
+      if (d.ok) { root.items = d.items; root.loaded = true; root.error = root.unseenError }
       if (root.focusId !== "") {
         for (var i = 0; i < root.rows.length; i++) if (root.rows[i].id === root.focusId) root.cursor = i
         root.focusId = ""
@@ -119,10 +124,13 @@ Panel {
     if (notifyOnCopy) Quickshell.execDetached(["omarchy-notification-send", "-g", "󰆏", title, body])
   }
 
+  // Only web and mail addresses are opened; a bare host gets https://.
   function urlOf(it) {
-    var u = it.type === "login" ? (it.url || "") : it.type === "link" ? (it.value || "") : ""
+    var u = String(it.type === "login" ? (it.url || "") : it.type === "link" ? (it.value || "") : "").trim()
     if (u === "") return ""
-    return /^[a-z][a-z0-9+.-]*:/i.test(u) ? u : "https://" + u
+    if (/^(https?:\/\/|mailto:)/i.test(u)) return u
+    if (/^[a-z][a-z0-9+.-]*:(?!\d)/i.test(u)) return ""
+    return "https://" + u
   }
 
   function copy(it, field) {
@@ -131,7 +139,8 @@ Panel {
     call(actProc, ["copy", it.id, field, String(root.clearSeconds)], function(d) {
       if (!d.ok) return
       var what = field === "user" ? "Username copied" : it.type === "login" || it.type === "password" ? "Password copied" : d.secret ? "Secret copied" : "Copied"
-      root.notify(what, it.title + (d.clear ? " · clears in " + d.clear + " s" : ""))
+      // No title or value here: notification text shows in the process list.
+      root.notify(what, d.clear ? "Clears in " + d.clear + " s" : "")
       root.close()
     })
   }
@@ -326,6 +335,7 @@ Panel {
       revealId = ""
       revealText = ""
       confirmDelete = false
+      if (unseenError !== "" && error === unseenError && loaded) unseenError = ""
     }
   }
   onQueryChanged: cursor = 0
@@ -348,6 +358,9 @@ Panel {
     running: root.editing && !root.opened
     onTriggered: root.closeForm()
   }
+
+  // Tightens file permissions at shell start, without touching the keyring.
+  Component.onCompleted: Quickshell.execDetached([root.helper, "secure"])
 
   Timer {
     id: revealTimer
@@ -479,6 +492,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         visible: root.error !== ""
         width: parent.width
         wrapMode: Text.Wrap
@@ -537,6 +551,7 @@ Panel {
               }
 
               Text {
+                textFormat: Text.PlainText
                 id: kindIcon
                 anchors.left: parent.left
                 anchors.leftMargin: Style.space(10)
@@ -557,6 +572,7 @@ Panel {
                 spacing: Style.space(1)
 
                 Text {
+                  textFormat: Text.PlainText
                   width: parent.width
                   text: (row.modelData.pinned ? "󰐃 " : "") + row.modelData.title
                   color: root.fg
@@ -566,6 +582,7 @@ Panel {
                   elide: Text.ElideRight
                 }
                 Text {
+                  textFormat: Text.PlainText
                   width: parent.width
                   text: root.subtitle(row.modelData)
                   color: root.revealId === row.modelData.id ? Commons.Color.accent : root.dim
@@ -587,6 +604,7 @@ Panel {
                   model: root.actionsFor(row.modelData)
 
                   delegate: Text {
+                    textFormat: Text.PlainText
                     id: actIcon
                     required property var modelData
                     text: modelData.icon
@@ -615,6 +633,7 @@ Panel {
           }
 
           Text {
+            textFormat: Text.PlainText
             visible: root.rows.length === 0
             width: parent.width
             topPadding: Style.space(10)
@@ -637,6 +656,7 @@ Panel {
         bottomPadding: Style.space(6)
 
         Text {
+          textFormat: Text.PlainText
           anchors.horizontalCenter: parent.horizontalCenter
           text: "󰠮"
           color: root.dim
@@ -644,6 +664,7 @@ Panel {
           font.pixelSize: Style.font.displayLarge
         }
         Text {
+          textFormat: Text.PlainText
           width: parent.width
           horizontalAlignment: Text.AlignHCenter
           wrapMode: Text.Wrap
@@ -653,6 +674,7 @@ Panel {
           font.pixelSize: Style.font.bodySmall
         }
         Text {
+          textFormat: Text.PlainText
           width: parent.width
           horizontalAlignment: Text.AlignHCenter
           wrapMode: Text.Wrap
@@ -670,6 +692,7 @@ Panel {
         implicitHeight: Math.max(hint.implicitHeight, backupRow.implicitHeight)
 
         Text {
+          textFormat: Text.PlainText
           id: hint
           anchors.left: parent.left
           anchors.right: backupRow.left
@@ -720,6 +743,7 @@ Panel {
       spacing: Style.space(10)
 
       Text {
+        textFormat: Text.PlainText
         text: (root.formId === "" ? "New " : "Edit ") + root.kind(root.formType).label.toLowerCase()
         color: root.fg
         font.family: root.font
@@ -741,7 +765,7 @@ Panel {
       TextField {
         id: titleField
         width: parent.width
-        placeholderText: "Title (optional), e.g. Odoo staging admin"
+        placeholderText: "Title (optional), e.g. Staging server admin"
         foreground: root.fg
         font.family: root.font
         Keys.onPressed: function(e) { root.formKey(e, false) }
@@ -768,6 +792,7 @@ Panel {
         boundsBehavior: Flickable.StopAtBounds
 
         QQC.TextArea.flickable: QQC.TextArea {
+          textFormat: TextEdit.PlainText
           id: valueArea
           wrapMode: TextEdit.Wrap
           placeholderText: root.formType === "link" ? "https://…" : root.formType === "email" ? "name@example.com"
@@ -853,7 +878,7 @@ Panel {
       TextField {
         id: groupField
         width: parent.width
-        placeholderText: "Group (optional), e.g. Odoo, Shopify, client name"
+        placeholderText: "Group (optional), e.g. Work, Home, Servers"
         foreground: root.fg
         font.family: root.font
         Keys.onPressed: function(e) { root.formKey(e, false) }
@@ -888,6 +913,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         visible: root.error !== ""
         width: parent.width
         wrapMode: Text.Wrap
