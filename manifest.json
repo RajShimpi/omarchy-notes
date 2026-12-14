@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "techspawn.notes",
   "name": "Notes",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": "Raj Shimpi",
   "license": "MIT",
   "description": "Encrypted notes in the bar for the things you copy every day: text, links, emails, passwords, logins and code snippets. Click to copy; passwords are copied as sensitive and cleared from the clipboard after a while.",

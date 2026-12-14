@@ -17,13 +17,21 @@ Panel {
   ipcTarget: "techspawn.notes"
   manageIpc: true
 
-  readonly property string helper: Qt.resolvedUrl("scripts/notes").toString().replace(/^file:\/\//, "")
-  readonly property int clearSeconds: Math.max(0, Number(setting("clearSeconds", 45)) || 0)
+  readonly property string helper: decodeURIComponent(Qt.resolvedUrl("scripts/notes").toString().replace(/^file:\/\//, ""))
+  // A setting that is not a number falls back to 45 s rather than to "never clear".
+  readonly property int clearSeconds: {
+    var n = Number(setting("clearSeconds", 45))
+    return isFinite(n) && n >= 0 ? Math.min(Math.round(n), 600) : 45
+  }
   readonly property bool notifyOnCopy: setting("notify", true) !== false
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(root.fg, 1.6)
   readonly property string font: root.bar ? root.bar.fontFamily : Style.font.family
   readonly property string mask: "••••••••••"
+  // The same limits the helper keeps. An answer longer than maxReply is not parsed, and the list
+  // keeps at most maxNotes notes with fields of fixed length, so searching scans a bounded model.
+  readonly property int maxReply: 4 * 1024 * 1024
+  readonly property int maxNotes: 1000
 
   readonly property var kinds: [
     { value: "text", label: "Text", icon: "󰎞" },
@@ -45,6 +53,11 @@ Panel {
   property string focusId: ""
   property string revealId: ""
   property string revealText: ""
+  // Answers from the helper arrive later. These count the requests, so an answer to
+  // an older one (the panel closed since, or another form opened) is dropped
+  // instead of putting a secret back on show or replacing what is being edited.
+  property int revealSeq: 0
+  property int formSeq: 0
 
   // Form state; the field texts live in the fields themselves.
   property bool editing: false
@@ -55,6 +68,7 @@ Panel {
   property bool typeTouched: false
   property bool showSecret: false
   property bool confirmDelete: false
+  property string formLoaded: ""  // digest of an opened note's fields, to tell a draft from a note only looked at
   readonly property bool secretType: formType === "password" || formType === "login"
 
   function kind(t) {
@@ -93,25 +107,57 @@ Panel {
     return true
   }
 
+  function clip(v, n) { return String(v === undefined || v === null ? "" : v).slice(0, n) }
+
   function reply(proc, text) {
-    var d
-    try { d = JSON.parse(text) } catch (e) { d = { ok: false, error: "The notes helper returned no data" } }
-    if (!d.ok && d.error !== "Cancelled") fail(d.error || "Something went wrong")
+    var d = null
+    if (text.length > maxReply) d = { ok: false, error: "The notes helper answered with more than the panel takes" }
+    else try { d = JSON.parse(text) } catch (e) { d = null }
+    if (!d || typeof d !== "object") d = { ok: false, error: "The notes helper returned no data" }
+    if (!d.ok && d.error !== "Cancelled") fail(clip(d.error || "Something went wrong", 500))
     if (proc.cb) proc.cb(d)
   }
 
+  // The list as the panel keeps it: only the fields it shows, searches and opens, each cut to a
+  // fixed length, and no more than maxNotes of them, whatever the answer held.
+  function listed(raw) {
+    var out = [], i, it, type
+    if (!Array.isArray(raw)) return out
+    for (i = 0; i < raw.length && out.length < maxNotes; i++) {
+      it = raw[i]
+      if (!it || typeof it !== "object" || Array.isArray(it)) continue
+      type = clip(it.type, 16)
+      out.push({
+        id: clip(it.id, 64), type: type, title: clip(it.title, 200), group: clip(it.group, 100),
+        user: clip(it.user, 320), url: clip(it.url, 4096), preview: clip(it.preview, 241),
+        value: type === "link" && !it.secret ? clip(it.value, 4096) : "",
+        secret: !!it.secret, pinned: !!it.pinned, hasValue: !!it.hasValue,
+        used: Number(it.used) || 0, updated: Number(it.updated) || 0
+      })
+    }
+    return out
+  }
+
   // Notification text shows in the process list, so it stays fixed: the
-  // details are only shown in the panel.
+  // details are only shown in the panel. Nothing waits for the notification;
+  // `timeout` ends it after 10 seconds if it has not returned, and kills it
+  // 2 seconds later if that did not do.
   function fail(msg) {
     error = msg
     if (opened) return
     unseenError = msg
-    Quickshell.execDetached(["omarchy-notification-send", "-g", "󰠮", "Notes", "Something went wrong. Open Notes to see what."])
+    Quickshell.execDetached(["timeout", "--kill-after=2", "10", "omarchy-notification-send", "-g", "󰠮", "Notes", "Something went wrong. Open Notes to see what."])
   }
 
   function refresh() {
     if (!call(listProc, ["list"], function(d) {
-      if (d.ok) { root.items = d.items; root.loaded = true; root.error = root.unseenError }
+      if (d.ok) {
+        root.items = root.listed(d.items)
+        root.loaded = true
+        root.error = root.unseenError
+        if (root.error === "" && Number(d.total) > root.items.length)
+          root.error = "Showing " + root.items.length + " of " + Number(d.total) + " notes: the pinned and the most recently used"
+      }
       if (root.focusId !== "") {
         for (var i = 0; i < root.rows.length; i++) if (root.rows[i].id === root.focusId) root.cursor = i
         root.focusId = ""
@@ -121,7 +167,7 @@ Panel {
   }
 
   function notify(title, body) {
-    if (notifyOnCopy) Quickshell.execDetached(["omarchy-notification-send", "-g", "󰆏", title, body])
+    if (notifyOnCopy) Quickshell.execDetached(["timeout", "--kill-after=2", "10", "omarchy-notification-send", "-g", "󰆏", title, body])
   }
 
   // Only web and mail addresses are opened; a bare host gets https://.
@@ -140,7 +186,8 @@ Panel {
       if (!d.ok) return
       var what = field === "user" ? "Username copied" : it.type === "login" || it.type === "password" ? "Password copied" : d.secret ? "Secret copied" : "Copied"
       // No title or value here: notification text shows in the process list.
-      root.notify(what, d.clear ? "Clears in " + d.clear + " s" : "")
+      var clears = Math.round(Number(d.clear)) || 0
+      root.notify(what, clears > 0 ? "Clears in " + clears + " s" : "")
       root.close()
     })
   }
@@ -164,13 +211,22 @@ Panel {
     call(actProc, ["pin", it.id], function(d) { root.refresh() })
   }
 
+  function hideReveal() {
+    revealSeq++
+    revealId = ""
+    revealText = ""
+    revealTimer.stop()
+  }
+
   function reveal(it) {
     if (!it) return
-    if (revealId === it.id) { revealId = ""; revealText = ""; return }
+    if (revealId === it.id) { hideReveal(); return }
+    if (getProc.running) return
+    var seq = ++revealSeq
     call(getProc, ["get", it.id], function(d) {
-      if (!d.ok) return
+      if (!d.ok || seq !== root.revealSeq || !root.opened) return
       root.revealId = it.id
-      root.revealText = d.item.value || ""
+      root.revealText = root.clip(d.item ? d.item.value : "", 500)  // one line is shown
       revealTimer.restart()
     })
   }
@@ -221,6 +277,10 @@ Panel {
 
   function valueNow() { return secretType ? passField.text : valueArea.text }
 
+  function formDigest() {
+    return Qt.md5(JSON.stringify([formType, formSecret, formPinned, titleField.text, userField.text, urlField.text, groupField.text, valueNow()]))
+  }
+
   function setFields(it) {
     typeTouched = true  // filling the fields is not the user typing
     formType = it.type || "text"
@@ -239,6 +299,7 @@ Panel {
     confirmDelete = false
     showSecret = false
     if (!it) {
+      formSeq++
       formId = ""
       setFields({ type: filter !== "all" ? filter : "text" })
       typeTouched = filter !== "all"
@@ -246,10 +307,13 @@ Panel {
       focusLater(titleField)
       return
     }
+    if (getProc.running) return
+    var seq = ++formSeq
     call(getProc, ["get", it.id], function(d) {
-      if (!d.ok) return
-      root.formId = d.item.id
+      if (!d.ok || !d.item || seq !== root.formSeq || !root.opened) return
+      root.formId = root.clip(d.item.id, 64)
       root.setFields(d.item)
+      root.formLoaded = root.formDigest()
       root.editing = true
       root.focusLater(titleField)
     })
@@ -271,7 +335,9 @@ Panel {
   }
 
   function closeForm() {
+    formSeq++
     editing = false
+    formLoaded = ""
     setFields({})  // drop secrets from the fields
     focusLater(search)
   }
@@ -289,24 +355,27 @@ Panel {
       id: formId, type: formType, title: titleField.text, user: userField.text, url: urlField.text,
       group: groupField.text, value: v, secret: formSecret, pinned: formPinned
     })
-    saveProc.cb = afterSave
+    var seq = formSeq
+    saveProc.cb = function(d) { root.afterSave(d, seq) }
     saveProc.stdinEnabled = true
     saveProc.command = [root.helper, "save"]
     saveProc.running = true
   }
 
-  function afterSave(d) {
+  function afterSave(d, seq) {
     if (!d.ok) return
-    focusId = d.id
-    closeForm()
+    focusId = clip(d.id, 64)
+    // Close the form that was saved, not one opened while the save was running.
+    if (seq === formSeq) closeForm()
     refresh()
   }
 
   function removeNote() {
     if (!confirmDelete) { confirmDelete = true; return }
+    var seq = formSeq
     call(actProc, ["delete", formId], function(d) {
       if (!d.ok) return
-      root.closeForm()
+      if (seq === root.formSeq) root.closeForm()
       root.refresh()
     })
   }
@@ -332,9 +401,11 @@ Panel {
       refresh()
       if (!editing) { search.text = ""; query = ""; cursor = 0 }
     } else {
-      revealId = ""
-      revealText = ""
+      hideReveal()
+      showSecret = false  // a draft kept for later is masked again
       confirmDelete = false
+      // A note that was opened and left as it was is not a draft: its secret goes now.
+      if (editing && formId !== "" && formDigest() === formLoaded) closeForm()
       if (unseenError !== "" && error === unseenError && loaded) unseenError = ""
     }
   }
@@ -351,8 +422,8 @@ Panel {
     }
   }
 
-  // A draft survives closing the panel (to go copy something), but not for long:
-  // after a few minutes it is dropped, along with any password typed into it.
+  // Unsaved changes survive closing the panel (to go copy something), but not for
+  // long: after a few minutes they are dropped, along with any password among them.
   Timer {
     interval: 300000
     running: root.editing && !root.opened
@@ -365,7 +436,7 @@ Panel {
   Timer {
     id: revealTimer
     interval: 15000
-    onTriggered: { root.revealId = ""; root.revealText = "" }
+    onTriggered: root.hideReveal()
   }
 
   Process {
@@ -398,6 +469,8 @@ Panel {
       saveProc.stdinEnabled = false
       saveProc.payload = ""
     }
+    // Also when the helper could not be started: the note must not stay behind here.
+    onRunningChanged: if (!running) payload = ""
     stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.reply(saveProc, text) }
   }
 
@@ -440,6 +513,7 @@ Panel {
           id: search
           width: parent.width - addButton.width - parent.spacing
           placeholderText: "Search notes…"
+          maximumLength: 200
           foreground: root.fg
           font.family: root.font
           onTextChanged: root.query = text
@@ -857,11 +931,14 @@ Panel {
           fontFamily: root.font
           bordered: true
           enabled: !actProc.running
-          onClicked: root.call(actProc, ["gen", "20"], function(d) {
-            if (!d.ok) return
-            passField.text = d.password
-            root.showSecret = true
-          })
+          onClicked: {
+            var seq = root.formSeq
+            root.call(actProc, ["gen", "20"], function(d) {
+              if (!d.ok || seq !== root.formSeq) return
+              passField.text = root.clip(d.password, 128)
+              root.showSecret = true
+            })
+          }
         }
       }
 

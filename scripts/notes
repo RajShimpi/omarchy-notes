@@ -2,7 +2,7 @@
 """Notes vault for the techspawn.notes bar widget: text, links, emails,
 passwords, logins and code snippets you copy every day.
 
-  notes list                       -> {"ok", "items": [...]}  (secret values left out)
+  notes list                       -> {"ok", "items": [...], "total"}  (no secret values; texts as a preview)
   notes get <id>                   -> {"ok", "item"}          (with the secret, for edit/reveal)
   notes save                       (stdin = item JSON, no id = new) -> {"ok", "id"}
   notes delete <id> | pin <id>
@@ -15,21 +15,49 @@ passwords, logins and code snippets you copy every day.
 
 Everything lives in ~/.local/share/omarchy-notes/vault.enc, AES-256 encrypted
 (openssl) with a random key kept in the login keyring (secret-tool, service
-techspawn-notes). Secrets never go through argv: values travel on stdin, so
-they don't show in ps. Copied secrets are marked sensitive, which both
-clipboard histories skip, and are cleared from the clipboard after a while.
+techspawn-notes). Secrets never go through argv or a child's environment: values
+and the key travel on pipes, so they don't show in ps. Copied secrets are marked
+sensitive, which both clipboard histories skip, and are cleared from the
+clipboard after a while.
+
+Exits 0 when the command worked and 1 when it printed {"ok": false, ...}.
+
+Everything it takes in or hands on is bounded (see the limits below).
+
+Time limits are set here and do not depend on who calls it. The first thing a
+run does is set an alarm that it does not handle, so the kernel ends it after
+195 seconds whatever it is doing (495 for export and 795 for import, which show
+dialogs; 795 for the child that clears the clipboard later). Before that, every
+program it starts gets a time limit of its own, never more than what is left of
+the run, and is killed with everything it started when the time is up. The
+vault lock is waited for 30 seconds, then the command fails. Only this process
+ever holds the lock: every file it opens is close-on-exec, so no program it
+starts can keep the lock or the vault open.
 """
-import fcntl, glob, hashlib, hmac, json, os, re, secrets, shutil, stat, string, subprocess, sys, time, uuid
+import errno, fcntl, glob, hashlib, hmac, json, os, re, secrets, select, shutil, signal, stat, string, subprocess, sys, tempfile, time, uuid
 from contextlib import contextmanager
 
 HOME = os.path.expanduser("~")
-DIR = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), "omarchy-notes")
+DATA_HOME = os.environ.get("XDG_DATA_HOME") or ""
+# A relative XDG_DATA_HOME is ignored, as the XDG specification asks.
+DIR = os.path.join(DATA_HOME if os.path.isabs(DATA_HOME) else os.path.join(HOME, ".local/share"), "omarchy-notes")
 VAULT = os.path.join(DIR, "vault.enc")
 MAGIC = b"TSNOTES1"
 SERVICE = ["service", "techspawn-notes", "account", "vault-key"]
 TYPES = ("text", "link", "email", "password", "login", "code")
 ALWAYS_SECRET = ("password", "login")
 PREVIEW = 240
+LIMIT = 32 * 1024 * 1024   # most bytes read from vault.enc or a backup file; a bigger one is refused, not read
+OUT_MAX = 4 * 1024 * 1024  # most bytes of one answer (the panel parses no more) and of a note sent in on stdin
+MAX_NOTES = 1000           # notes the vault takes, and the most the panel is ever given to list and search
+FIELD_MAX = {"title": 200, "user": 320, "url": 4096, "group": 100, "value": 262144}  # characters of a saved note
+FIELD_NAMES = {"title": "title", "user": "username", "url": "website", "group": "group", "value": "note"}
+CLEAR_MAX = 600            # longest wait before a copied secret is cleared, as in the widget's settings
+DIALOG_TIMEOUT = 300       # a passphrase or file dialog left open is closed after this many seconds
+LOCK_WAIT = 30             # seconds to wait for the vault lock; then the command fails, it never goes on without it
+RUN_MAX = 180              # seconds a run has (plus its dialogs, plus the wait before a clear): what it starts gets no more
+HARD_EXTRA = 15            # this long after that the kernel ends the run, whatever it is doing (see main)
+DEADLINE = float("inf")    # when RUN_MAX is over; set first thing in main
 
 
 class VaultError(Exception):
@@ -37,71 +65,188 @@ class VaultError(Exception):
 
 
 def out(obj):
-    print(json.dumps(obj))
+    text = json.dumps(obj)
+    if len(text) > OUT_MAX:
+        raise VaultError("That is more than the panel takes at once (it can still be copied or backed up)")
+    print(text)
+
+
+# ---------- other programs ----------
+
+def run(args, most, data=None, text=False, capture=True, pass_fds=()):
+    """Runs a program and waits for it: `most` seconds, or what is left of this run if that is less.
+    When the time is up the program is killed together with everything it started (it gets a session
+    of its own for that) and subprocess.TimeoutExpired is raised. It is given stdin, stdout, stderr
+    and pass_fds, nothing else: every file this helper opens, the vault lock among them, is close-on-exec."""
+    sink = subprocess.PIPE if capture else subprocess.DEVNULL
+    p = subprocess.Popen(args, stdin=subprocess.DEVNULL if data is None else subprocess.PIPE, stdout=sink, stderr=sink,
+                         text=text, pass_fds=pass_fds, start_new_session=True)
+    try:
+        stdout, stderr = p.communicate(data, timeout=max(0.1, min(most, DEADLINE - time.monotonic())))
+    except BaseException:
+        stop(p)
+        raise
+    return subprocess.CompletedProcess(args, p.returncode, stdout, stderr)
+
+
+def stop(p):
+    """Kills a program that was started with a session of its own, and whatever it started."""
+    if p.returncode is None:  # not reaped yet, so the process group with its pid is still its own
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            p.kill()
+        try:
+            p.wait(timeout=5)  # it was killed, so this returns at once; no open-ended wait anywhere
+        except subprocess.TimeoutExpired:
+            pass
 
 
 # ---------- permissions ----------
 
 def tighten(path):
-    """Owner-only: 0700 for a folder, 0600 for a file."""
+    """Owner-only: 0700 for a folder, 0600 for a file. A link is left alone, never followed."""
     try:
-        mode = os.stat(path).st_mode
-        want = 0o700 if stat.S_ISDIR(mode) else 0o600 if stat.S_ISREG(mode) else None
-        if want is not None and stat.S_IMODE(mode) != want:
+        st = os.lstat(path)
+        want = 0o700 if stat.S_ISDIR(st.st_mode) else 0o600 if stat.S_ISREG(st.st_mode) else None
+        if want is not None and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) != want:
             os.chmod(path, want)
     except OSError:
         pass  # missing, or not ours to change
 
 
+def own_folder(path):
+    """True for a real folder of this user: not a link to somewhere else, not someone else's."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
+
+
 def secure():
     """Runs before every command, so files left by older versions are tightened too."""
-    tighten(DIR)
-    try:
-        names = os.listdir(DIR)
-    except OSError:
-        names = []
-    for name in names:
-        tighten(os.path.join(DIR, name))
+    if own_folder(DIR):  # never through a link: what it points at is not ours to change
+        tighten(DIR)
+        try:
+            names = os.listdir(DIR)
+        except OSError:
+            names = []
+        for name in names:
+            tighten(os.path.join(DIR, name))
     for path in glob.glob(os.path.join(glob.escape(HOME), "Documents", "omarchy-notes-*.json.gpg")):
         tighten(path)
 
 
-def open_private(path, flags):
-    fd = os.open(path, flags | os.O_CREAT, 0o600)
-    os.fchmod(fd, 0o600)
-    return fd
+def data_folder():
+    """Makes the notes folder if needed and refuses one that is not a real folder of this user,
+    so that nothing is read from or written to wherever a link in its place points."""
+    if not os.path.lexists(DIR):
+        os.makedirs(DIR, mode=0o700, exist_ok=True)
+    if not own_folder(DIR):
+        raise VaultError("The notes folder is a link or is not yours, so it is not used: " + DIR)
+    tighten(DIR)
+
+
+def replace_file(path, data):
+    """Puts data at path in one step and never touches what is there: a new owner-only file beside it
+    (made exclusively, so never an existing file or a link), synced, then renamed over the old one.
+    Whatever interrupts this, path holds the old content or the new, whole."""
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_capped(f, what, limit=LIMIT):
+    raw = f.read(limit + 1)
+    if len(raw) > limit:
+        raise VaultError(what + " is too large")
+    return raw
+
+
+@contextmanager
+def locked(write):
+    """Holds the vault lock (two monitors = two bars, both may write). Waits LOCK_WAIT seconds for it
+    at most and then fails: nothing is read or written without the lock."""
+    try:
+        # Opened read-only: the lock file is only ever locked, never written.
+        fd = os.open(os.path.join(DIR, ".lock"), os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise VaultError("The vault's lock file is a link; links are not followed")
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise VaultError("The vault's lock file is not a plain file of yours")
+        deadline = min(time.monotonic() + LOCK_WAIT, DEADLINE)
+        while True:
+            try:
+                fcntl.flock(fd, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise VaultError("Notes is busy with another change; try again in a moment")
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
 
 
 # ---------- key + crypto ----------
 
-def keyring_key(create):
+def secret_tool(args, key=None, most=120):
     try:
-        r = subprocess.run(["secret-tool", "lookup"] + SERVICE, capture_output=True, text=True, timeout=120)
+        return run(["secret-tool"] + args + SERVICE, most, data=key, text=True)
     except FileNotFoundError:
-        raise VaultError("secret-tool is missing (pacman -S libsecret)")
+        raise VaultError("secret-tool is missing (it comes with libsecret)")
     except subprocess.TimeoutExpired:
         raise VaultError("The keyring didn't answer (is it locked?)")
-    key = r.stdout.strip()
-    if key:
-        return key
-    if not create:
-        # Never make a new key while a vault exists: it could not be opened again.
-        raise VaultError("Couldn't read the vault key from the keyring. Is the keyring unlocked?")
+
+
+def keyring_key(most=120):
+    """The vault key from the keyring, or "" if it gives none (no entry, locked, not running)."""
+    key = secret_tool(["lookup"], most=most).stdout.strip()
+    if "\n" in key or len(key) > 1000:
+        # openssl takes the key as one line; no version of this helper made such a key.
+        raise VaultError("The keyring entry is not a notes vault key")
+    return key
+
+
+def new_keyring_key():
     key = secrets.token_hex(32)
-    r = subprocess.run(["secret-tool", "store", "--label=Omarchy Notes vault key"] + SERVICE,
-                       input=key, capture_output=True, text=True, timeout=120)
-    check = subprocess.run(["secret-tool", "lookup"] + SERVICE, capture_output=True, text=True, timeout=120)
-    if r.returncode or check.stdout.strip() != key:
+    r = secret_tool(["store", "--label=Omarchy Notes vault key"], key, most=60)
+    if r.returncode or keyring_key(60) != key:
         raise VaultError("Couldn't save the vault key in the keyring: " + (r.stderr.strip() or "unknown error"))
     return key
 
 
 def openssl(data, key, decrypt):
-    cmd = ["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "10000", "-md", "sha256", "-a", "-A",
-           "-pass", "env:TS_NOTES_KEY"]
-    if decrypt:
-        cmd.append("-d")
-    r = subprocess.run(cmd, input=data, capture_output=True, timeout=30, env=dict(os.environ, TS_NOTES_KEY=key))
+    # The key reaches openssl on a pipe of its own: not in argv and not in its environment,
+    # where other programs of this user could read it for as long as openssl runs.
+    r_fd, w_fd = os.pipe()
+    try:
+        try:
+            os.write(w_fd, key.encode() + b"\n")
+        finally:
+            os.close(w_fd)
+        cmd = ["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "10000", "-md", "sha256", "-a", "-A",
+               "-pass", "fd:%d" % r_fd]
+        if decrypt:
+            cmd.append("-d")
+        r = run(cmd, 30, data=data, pass_fds=(r_fd,))
+    finally:
+        os.close(r_fd)
     if r.returncode:
         raise VaultError("Couldn't " + ("decrypt" if decrypt else "encrypt") + " the vault")
     return r.stdout
@@ -111,10 +256,29 @@ def mac(key, body):
     return hmac.new(hashlib.sha256(b"mac:" + key.encode()).digest(), body, hashlib.sha256).hexdigest().encode()
 
 
-def read_vault(key):
-    if not os.path.exists(VAULT):
+def read_vault_file():
+    """vault.enc as it is on disk, or None if there is none. A link in its place is refused, and so is
+    a file over LIMIT, before any of it is read into memory."""
+    try:
+        fd = os.open(VAULT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise VaultError("vault.enc is a link; links are not followed")
+        raise
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise VaultError("vault.enc is not a regular file")
+        if st.st_size > LIMIT:
+            raise VaultError("vault.enc is too large")
+        return read_capped(f, "vault.enc")
+
+
+def open_vault(key, raw):
+    if raw is None:
         return {"version": 1, "items": []}
-    raw = open(VAULT, "rb").read()
     try:
         magic, tag, body = raw.split(b"\n", 2)
     except ValueError:
@@ -124,58 +288,71 @@ def read_vault(key):
     if not hmac.compare_digest(tag, mac(key, body.strip())):
         raise VaultError("The keyring key doesn't match vault.enc (wrong key or damaged file)")
     d = json.loads(openssl(body.strip(), key, True))
-    d.setdefault("items", [])
+    if not isinstance(d, dict) or not isinstance(d.setdefault("items", []), list):
+        raise VaultError("vault.enc does not hold notes")
     return d
 
 
-def write_vault(key, d):
-    os.makedirs(DIR, mode=0o700, exist_ok=True)
+def write_vault(key, d, previous):
+    """Saves the vault and keeps the one it replaces (as read under this lock) as vault.enc.bak.
+    Both are replaced in one step each, so vault.enc is never missing and never half written."""
     body = openssl(json.dumps(d, ensure_ascii=False).encode(), key, False).strip()
-    tmp = VAULT + ".tmp"
-    fd = open_private(tmp, os.O_WRONLY | os.O_TRUNC)
-    with os.fdopen(fd, "wb") as f:
-        f.write(MAGIC + b"\n" + mac(key, body) + b"\n" + body + b"\n")
-        f.flush()
-        os.fsync(f.fileno())
-    if os.path.exists(VAULT):
-        backup_previous()
-    os.replace(tmp, VAULT)
-
-
-def backup_previous():
-    """Keeps the previous vault as vault.enc.bak without ever leaving vault.enc missing."""
-    old = VAULT + ".bak.tmp"
-    if os.path.lexists(old):
-        os.remove(old)
-    try:
-        os.link(VAULT, old)
-    except OSError:  # a filesystem without hard links
-        shutil.copyfile(VAULT, old)
-    os.replace(old, VAULT + ".bak")
+    blob = MAGIC + b"\n" + mac(key, body) + b"\n" + body + b"\n"
+    if len(blob) > LIMIT:
+        raise VaultError("The vault would be too large to open again; nothing was saved")
+    # Only the holder of the write lock gets here, so a leftover temporary file is from an interrupted run.
+    for stale in glob.glob(os.path.join(glob.escape(DIR), "vault.enc*.tmp")):
+        try:
+            os.remove(stale)
+        except OSError:
+            pass
+    if previous is not None:
+        replace_file(VAULT + ".bak", previous)
+    replace_file(VAULT, blob)
+    try:  # the renames themselves; the vault is already in place, so a folder that cannot be synced is not an error
+        fd = os.open(DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 @contextmanager
 def vault(write=False):
-    """Yields the decrypted vault; with write=True it is saved on exit, under a lock
-    (two monitors = two bars, both may write)."""
-    if not write and not os.path.exists(VAULT):
+    """Yields the decrypted vault; with write=True it is saved on exit. Reading, changing and saving
+    all happen under one lock, on the vault as it is on disk at that moment."""
+    if not write and not os.path.lexists(VAULT):
         yield {"version": 1, "items": []}
         return
-    os.makedirs(DIR, mode=0o700, exist_ok=True)
-    tighten(DIR)
-    with os.fdopen(open_private(os.path.join(DIR, ".lock"), os.O_WRONLY), "wb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
-        # No new key while vault.enc or its backup exists: storing one would replace the old key.
-        key = keyring_key(create=write and not os.path.exists(VAULT) and not os.path.exists(VAULT + ".bak"))
-        d = read_vault(key)
+    data_folder()
+    # Asked before the lock is taken: an unlock prompt can stay open for a while, and nothing else should wait on it.
+    key = keyring_key()
+    # No new key while vault.enc or its backup exists: storing one would replace the key that opens them.
+    if not key and (not write or os.path.lexists(VAULT) or os.path.lexists(VAULT + ".bak")):
+        raise VaultError("Couldn't read the vault key from the keyring. Is the keyring unlocked?")
+    # Under the lock: openssl (30 seconds at most, twice for a change) and this helper's own reads and
+    # writes of the vault, which the hard limit in main covers.
+    with locked(write):
+        if not key:
+            # The first note ever, the one time the keyring is asked under the lock (60 seconds a call at
+            # most): making the key has to be one step with making the vault, or two bars that start
+            # together would each store a key and one of them would lock the other's vault for good.
+            key = keyring_key(60)
+            if not key and (os.path.lexists(VAULT) or os.path.lexists(VAULT + ".bak")):
+                raise VaultError("Couldn't read the vault key from the keyring. Is the keyring unlocked?")
+            key = key or new_keyring_key()
+        raw = read_vault_file()
+        d = open_vault(key, raw)
         yield d
         if write:
-            write_vault(key, d)
+            write_vault(key, d, raw)
 
 
 def find(d, item_id):
     for it in d["items"]:
-        if it.get("id") == item_id:
+        if isinstance(it, dict) and it.get("id") == item_id:
             return it
     raise VaultError("That note no longer exists")
 
@@ -186,16 +363,30 @@ def is_secret(it):
     return it.get("type") in ALWAYS_SECRET or bool(it.get("secret"))
 
 
+def clip(v, n):
+    return str(v if v is not None else "")[:n]
+
+
 def public(it):
-    p = {k: v for k, v in it.items() if k != "value"}
-    p["secret"] = is_secret(it)
-    v = it.get("value") or ""
+    """One note as the panel lists it: never a secret value, only the fields the list uses, and none
+    longer than a saved note may be, whatever an older version or an import put in the vault."""
+    t = it.get("type") if it.get("type") in TYPES else "text"
+    p = {"id": clip(it.get("id"), 64), "type": t, "title": clip(it.get("title"), FIELD_MAX["title"]),
+         "group": clip(it.get("group"), FIELD_MAX["group"]), "secret": is_secret(it), "pinned": bool(it.get("pinned"))}
+    if t == "login":
+        p["user"] = clip(it.get("user"), FIELD_MAX["user"])
+        p["url"] = clip(it.get("url"), FIELD_MAX["url"])
+    for k in ("created", "updated", "used", "uses"):
+        if isinstance(it.get(k), int):
+            p[k] = it[k]
+    v = clip(it.get("value"), LIMIT)
     p["hasValue"] = v != ""
     if not p["secret"]:
-        p["value"] = v
         flat = re.sub(r"\s+", " ", v).strip()
         p["preview"] = flat[:PREVIEW] + ("…" if len(flat) > PREVIEW else "")
         p["lines"] = v.count("\n") + 1 if v else 0
+        if t == "link" and len(v) <= FIELD_MAX["url"]:
+            p["value"] = v  # the list opens a link; of everything else it shows the preview
     return p
 
 
@@ -212,7 +403,7 @@ def guess_title(it):
     return (first[:60] + ("…" if len(first) > 60 else "")) or t.capitalize()
 
 
-def clean(raw, old=None):
+def clean(raw, old=None, limits=True):
     it = dict(old or {})
     t = raw.get("type") if raw.get("type") in TYPES else (it.get("type") or "text")
     it["type"] = t
@@ -228,6 +419,9 @@ def clean(raw, old=None):
         it.pop("url", None)
     if not it["value"] and not it.get("user"):
         raise VaultError("Add something to save")
+    for k, most in FIELD_MAX.items():
+        if limits and len(it.get(k) or "") > most:
+            raise VaultError(f"The {FIELD_NAMES[k]} is too long ({most} characters at most)")
     if not it["title"]:
         it["title"] = guess_title(it)
     now = int(time.time())
@@ -238,8 +432,22 @@ def clean(raw, old=None):
 
 
 def cmd_list():
+    """At most MAX_NOTES notes and OUT_MAX bytes, whatever the vault holds; "total" says how many there are."""
     with vault() as d:
-        out({"ok": True, "items": [public(it) for it in d["items"]]})
+        items = [public(it) for it in d["items"] if isinstance(it, dict)]
+    total = len(items)
+    sizes = [len(json.dumps(p)) + 2 for p in items]
+    if total > MAX_NOTES or sum(sizes) > OUT_MAX - 1024:
+        # More than the panel takes: the pinned and the most recently used go first, the rest is left out.
+        latest = sorted(range(total), key=lambda i: (not items[i]["pinned"], -(items[i].get("used") or items[i].get("updated") or 0)))
+        keep, size = [], 0
+        for i in latest[:MAX_NOTES]:
+            size += sizes[i]
+            if size > OUT_MAX - 1024:
+                break
+            keep.append(items[i])
+        items = keep
+    out({"ok": True, "items": items, "total": total})
 
 
 def cmd_get(item_id):
@@ -248,7 +456,7 @@ def cmd_get(item_id):
 
 
 def cmd_save():
-    raw = json.loads(sys.stdin.read() or "{}")
+    raw = json.loads(read_capped(sys.stdin, "That note", OUT_MAX) or "{}")
     with vault(write=True) as d:
         if raw.get("id"):
             old = find(d, raw["id"])
@@ -256,6 +464,8 @@ def cmd_save():
             d["items"][d["items"].index(old)] = new
         else:
             new = clean(raw)
+            if len(d["items"]) >= MAX_NOTES:
+                raise VaultError(f"The vault is full ({MAX_NOTES} notes); delete one you no longer need first")
             d["items"].append(new)
     out({"ok": True, "id": new["id"], "title": new["title"]})
 
@@ -287,47 +497,71 @@ def take(item_id, field):
     return it, text, field == "value" and is_secret(it)
 
 
-def detach(args, data):
-    # The helper's stdout is the panel's pipe: a child holding it open would make the
-    # panel wait for it, so children get /dev/null and their own session.
-    p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
-    p.stdin.write(data)
-    p.stdin.close()
-    return p
-
-
 def cmd_copy(item_id, field="value", clear="45"):
     it, text, secret = take(item_id, field)
-    p = detach(["wl-copy"] + (["--sensitive"] if secret else []), text.encode())
-    p.wait(timeout=5)  # wl-copy forks its server and returns once the clipboard is set
-    clear = int(clear) if str(clear).isdigit() else 45
+    try:
+        # wl-copy forks its server and returns once the clipboard is set.
+        copied = run(["wl-copy"] + (["--sensitive"] if secret else []), 5, data=text.encode(), capture=False).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        copied = False
+    if not copied:
+        raise VaultError("Couldn't copy it: wl-copy failed (is wl-clipboard there and up to date?)")
+    clear = min(int(clear), CLEAR_MAX) if re.fullmatch(r"[0-9]{1,9}", str(clear)) else 45
     if secret and clear > 0:
-        detach([sys.executable, os.path.abspath(__file__), "_clear", str(clear)],
-               hashlib.sha256(text.encode()).hexdigest().encode())
+        # Not waited for: another run of this helper, with its own time limits and in its own session, that
+        # clears the clipboard later. Its output is not the panel's pipe, or the panel would wait for it.
+        # It gets a hash and a length to recognise the secret by, not the secret.
+        p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_clear", str(clear)], stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        p.stdin.write(("%s %d" % (hashlib.sha256(text.encode()).hexdigest(), len(text.encode()))).encode())
+        p.stdin.close()
     out({"ok": True, "title": it.get("title", ""), "field": field, "secret": secret, "clear": clear if secret else 0})
 
 
-def cmd_clear(seconds):
-    want = sys.stdin.read().strip()
-    time.sleep(int(seconds))
+def clipboard_start(limit):
+    """The first `limit` bytes on the clipboard, whatever its size, waiting 3 seconds at most.
+    None if it cannot be read."""
     try:
-        cur = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, timeout=3).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return
-    # Only clear if the clipboard still holds the secret, not something copied since.
-    if hashlib.sha256(cur).hexdigest() == want:
-        subprocess.run(["wl-copy", "--clear"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p = subprocess.Popen(["wl-paste", "--no-newline"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return None
+    fd, buf, deadline = p.stdout.fileno(), b"", time.monotonic() + 3
+    try:
+        while len(buf) < limit:
+            if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+                return None
+            chunk = os.read(fd, limit - len(buf))
+            if not chunk:
+                break
+            buf += chunk
+        return buf
+    finally:
+        stop(p)
+
+
+def cmd_clear(seconds):
+    want, _, size = sys.stdin.read(200).partition(" ")
+    time.sleep(min(int(seconds), CLEAR_MAX))
+    cur = clipboard_start(int(size) + 1)  # one byte more than the secret: anything longer is not it
+    # Only clear if the clipboard still holds the secret, not something copied since. A clipboard
+    # that cannot be read is cleared too, rather than maybe leaving the secret in it.
+    if cur is None or hashlib.sha256(cur).hexdigest() == want:
+        run(["wl-copy", "--clear"], 5, capture=False)
 
 
 def cmd_type(item_id, field="value"):
     if not shutil.which("wtype"):
-        raise VaultError("wtype is missing (pacman -S wtype)")
+        raise VaultError("wtype is missing")
     it, text, _ = take(item_id, field)
-    out({"ok": True, "title": it.get("title", "")})
-    sys.stdout.flush()
     time.sleep(0.45)  # let the panel close and focus go back to the window
-    subprocess.run(["wtype", "-"], input=text.encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        typed = run(["wtype", "-"], 60, data=text.encode(), capture=False).returncode == 0
+    except subprocess.TimeoutExpired:
+        typed = False
+    if not typed:
+        raise VaultError("Couldn't type it: wtype failed")
+    out({"ok": True, "title": it.get("title", "")})
 
 
 def gen_password(length=20):
@@ -347,22 +581,33 @@ def cmd_gen(length="20"):
 # ---------- backup ----------
 
 def notify(title, body=""):
-    subprocess.run(["omarchy-notification-send", "-g", "󰠮", title, body],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    """Best effort: a notification that cannot be shown does not turn finished work into an error."""
+    try:
+        run(["omarchy-notification-send", "-g", "󰠮", title, body], 10, capture=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def zenity(args):
+    """Shows a dialog and returns what was entered. One left open is closed after a while."""
+    try:
+        r = run(["zenity"] + args, DIALOG_TIMEOUT, text=True)
+    except FileNotFoundError:
+        raise VaultError("zenity is missing; Backup and Import need it")
+    except subprocess.TimeoutExpired:
+        raise VaultError("The dialog was left open too long; nothing was done")
+    if r.returncode:
+        raise VaultError("Cancelled")
+    return r.stdout.rstrip("\n")
 
 
 def ask_passphrase(confirm):
-    args = ["zenity", "--forms", "--title=Notes backup", "--text=Backup passphrase",
-            "--add-password=Passphrase"] + (["--add-password=Repeat passphrase"] if confirm else []) + ["--separator=\n"]
-    try:
-        r = subprocess.run(args, capture_output=True, text=True)
-    except FileNotFoundError:
-        raise VaultError("zenity is missing (pacman -S zenity)")
-    if r.returncode:
-        raise VaultError("Cancelled")
-    parts = r.stdout.rstrip("\n").split("\n")
+    parts = zenity(["--forms", "--title=Notes backup", "--text=Backup passphrase", "--add-password=Passphrase"]
+                   + (["--add-password=Repeat passphrase"] if confirm else []) + ["--separator=\n"]).split("\n")
     if not parts[0]:
         raise VaultError("Empty passphrase")
+    if len(parts[0]) > 1000:  # it is handed to gpg through a pipe, which holds only so much
+        raise VaultError("That passphrase is too long (1000 characters at most)")
     if confirm and (len(parts) < 2 or parts[0] != parts[1]):
         raise VaultError("The passphrases don't match")
     return parts[0]
@@ -373,9 +618,8 @@ def gpg(args, data, passphrase):
     os.write(w_fd, passphrase.encode())
     os.close(w_fd)
     try:
-        r = subprocess.run(["gpg", "--batch", "--yes", "--quiet", "--no-symkey-cache", "--pinentry-mode", "loopback",
-                            "--passphrase-fd", str(r_fd)] + args,
-                           input=data, capture_output=True, pass_fds=(r_fd,), timeout=60)
+        r = run(["gpg", "--batch", "--yes", "--quiet", "--no-symkey-cache", "--pinentry-mode", "loopback",
+                 "--passphrase-fd", str(r_fd)] + args, 60, data=data, pass_fds=(r_fd,))
     finally:
         os.close(r_fd)
     if r.returncode:
@@ -383,24 +627,42 @@ def gpg(args, data, passphrase):
     return r.stdout
 
 
-def new_backup_path():
-    """A dated file in ~/Documents that does not replace an earlier backup."""
-    base = os.path.join(HOME, "Documents", time.strftime("omarchy-notes-%Y-%m-%d"))
-    path, n = base + ".json.gpg", 1
-    while os.path.lexists(path):
-        n += 1
-        path = f"{base}-{n}.json.gpg"
+def write_backup(data, path):
+    """Stores a finished backup owner-only and returns where. A file that was asked for by name is
+    replaced in one step. Otherwise it gets a dated name in ~/Documents that is taken exclusively, only
+    now that the backup is ready: it never replaces an earlier backup or goes through a link, however
+    long the passphrase dialog stayed open and whatever was saved there meanwhile."""
+    if path:
+        path = os.path.abspath(path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        replace_file(path, data)
+        return path
+    base, n = os.path.join(HOME, "Documents", time.strftime("omarchy-notes-%Y-%m-%d")), 1
+    os.makedirs(os.path.dirname(base), exist_ok=True)
+    while True:
+        path = base + ("" if n == 1 else f"-{n}") + ".json.gpg"
+        try:
+            # Takes the name with an empty file of ours. This fails if the name is in use, by a file or by a link.
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600))
+            break
+        except FileExistsError:
+            n += 1
+    try:
+        replace_file(path, data)  # the whole backup or none of it
+    except BaseException:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
     return path
 
 
 def cmd_export(path=""):
-    path = os.path.abspath(path) if path else new_backup_path()
     with vault() as d:
         plain = json.dumps(d, ensure_ascii=False, indent=1).encode()
     passphrase = ask_passphrase(confirm=True)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    gpg(["--symmetric", "--cipher-algo", "AES256", "--armor", "--output", path], plain, passphrase)
-    os.chmod(path, 0o600)
+    path = write_backup(gpg(["--symmetric", "--cipher-algo", "AES256", "--armor"], plain, passphrase), path)
     # Notification text is visible in the process list, so it names no files or notes.
     notify("Notes backup saved", "Look in your Documents folder")
     out({"ok": True, "path": path, "count": len(d["items"])})
@@ -410,7 +672,7 @@ def import_item(raw_it):
     """A cleaned copy of one imported note, keeping its id and timestamps."""
     if not isinstance(raw_it, dict):
         raise VaultError("That file is not a notes backup")
-    it = clean(raw_it)
+    it = clean(raw_it, limits=False)  # a backup comes back as it was; the list still shows it clipped
     given = str(raw_it.get("id") or "")
     if given:
         # Ids are passed to the helper as arguments, so free text must not become one.
@@ -424,25 +686,21 @@ def import_item(raw_it):
 
 def cmd_import(path=""):
     if not path:
-        try:
-            r = subprocess.run(["zenity", "--file-selection", "--title=Import notes", "--filename=" + HOME + "/Documents/"],
-                               capture_output=True, text=True)
-        except FileNotFoundError:
-            raise VaultError("zenity is missing (pacman -S zenity)")
-        if r.returncode:
-            raise VaultError("Cancelled")
-        path = r.stdout.rstrip("\n")
+        path = zenity(["--file-selection", "--title=Import notes", "--filename=" + HOME + "/Documents/"])
     with open(path, "rb") as f:
-        raw = f.read()
+        raw = read_capped(f, "That file")
     if raw.lstrip()[:1] not in (b"{", b"["):
-        raw = gpg(["--decrypt"], raw, ask_passphrase(confirm=False))
+        # A small backup can unpack into a huge one, so gpg is told where to stop as well.
+        raw = gpg(["--max-output", str(LIMIT), "--decrypt"], raw, ask_passphrase(confirm=False))
     incoming = json.loads(raw)
     incoming = incoming.get("items", []) if isinstance(incoming, dict) else incoming
     if not isinstance(incoming, list):
         raise VaultError("That file is not a notes backup")
+    if len(incoming) > MAX_NOTES:  # before the lock is taken: what is done while holding it stays small
+        raise VaultError(f"That file holds more notes than the vault takes ({MAX_NOTES}); nothing was imported")
     added = updated = 0
     with vault(write=True) as d:
-        by_id = {it["id"]: i for i, it in enumerate(d["items"])}
+        by_id = {it.get("id"): i for i, it in enumerate(d["items"]) if isinstance(it, dict)}
         for raw_it in incoming:
             it = import_item(raw_it)
             if it["id"] in by_id:
@@ -454,6 +712,8 @@ def cmd_import(path=""):
                 by_id[it["id"]] = len(d["items"])
                 d["items"].append(it)
                 added += 1
+        if added and len(d["items"]) > MAX_NOTES:
+            raise VaultError(f"That would make more than {MAX_NOTES} notes; nothing was imported")
     notify("Notes imported", f"{added} added, {updated} updated")
     out({"ok": True, "added": added, "updated": updated})
 
@@ -470,19 +730,36 @@ COMMANDS = {
 
 
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    # The hard time limit, before anything else and whoever started this (the panel, a key binding, a
+    # script). SIGALRM is put back to its default action and unblocked, so when the alarm goes off the
+    # kernel ends this process whatever it is doing, also in the middle of reading or writing a file on
+    # a filesystem that stopped answering, where no timeout of ours reaches. The vault lock ends with
+    # the process, because nothing else holds its descriptor, and vault.enc is whole, because it is only
+    # ever replaced by a finished file. Programs it starts are stopped earlier than this, by run().
+    global DEADLINE
+    allowed = RUN_MAX + {"export": DIALOG_TIMEOUT, "import": 2 * DIALOG_TIMEOUT, "_clear": CLEAR_MAX}.get(cmd, 0)
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+    signal.alarm(allowed + HARD_EXTRA)
+    DEADLINE = time.monotonic() + allowed
+    if cmd not in COMMANDS:
         print(__doc__.strip())
         sys.exit(2)
     os.umask(0o077)  # everything this creates is for the owner only
-    secure()
     try:
-        COMMANDS[sys.argv[1]](*sys.argv[2:])
+        secure()
+        COMMANDS[cmd](*sys.argv[2:])
+        return
     except VaultError as e:
-        out({"ok": False, "error": str(e)})
+        out({"ok": False, "error": str(e)[:500]})
+    except subprocess.TimeoutExpired as e:  # names the program only, not its arguments
+        out({"ok": False, "error": f"{os.path.basename(e.cmd[0])} took too long and was stopped"})
     except (TypeError, ValueError, OSError, subprocess.SubprocessError) as e:
-        out({"ok": False, "error": f"{type(e).__name__}: {e}"})
+        out({"ok": False, "error": f"{type(e).__name__}: {e}"[:500]})
     except Exception as e:  # the message could quote note contents: name the kind only
         out({"ok": False, "error": f"Unexpected error ({type(e).__name__})"})
+    sys.exit(1)
 
 
 if __name__ == "__main__":
