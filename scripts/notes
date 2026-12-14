@@ -7,7 +7,7 @@ passwords, logins and code snippets you copy every day.
   notes save                       (stdin = item JSON, no id = new) -> {"ok", "id"}
   notes delete <id> | pin <id>
   notes copy <id> [value|user|url] [clearSeconds]
-  notes type <id> [value|user]     (types it into the focused window with wtype)
+  notes type <id> [value|user]     (types it with wtype, if the active window stays the same; see cmd_type)
   notes gen [length]               -> {"ok", "password"}
   notes secure                     only tightens file permissions (every command does that)
   notes export [file]              (passphrase from zenity, gpg AES256)
@@ -18,7 +18,8 @@ Everything lives in ~/.local/share/omarchy-notes/vault.enc, AES-256 encrypted
 techspawn-notes). Secrets never go through argv or a child's environment: values
 and the key travel on pipes, so they don't show in ps. Copied secrets are marked
 sensitive, which both clipboard histories skip, and are cleared from the
-clipboard after a while.
+clipboard after a while, but only if the clipboard is then seen to still hold
+that secret: one that cannot be read back is left alone (see cmd_clear).
 
 Exits 0 when the command worked and 1 when it printed {"ok": false, ...}.
 
@@ -53,6 +54,7 @@ MAX_NOTES = 1000           # notes the vault takes, and the most the panel is ev
 FIELD_MAX = {"title": 200, "user": 320, "url": 4096, "group": 100, "value": 262144}  # characters of a saved note
 FIELD_NAMES = {"title": "title", "user": "username", "url": "website", "group": "group", "value": "note"}
 CLEAR_MAX = 600            # longest wait before a copied secret is cleared, as in the widget's settings
+ASK_MAX = 1024 * 1024      # most bytes read of what hyprctl says about the active window; more is not parsed
 DIALOG_TIMEOUT = 300       # a passphrase or file dialog left open is closed after this many seconds
 LOCK_WAIT = 30             # seconds to wait for the vault lock; then the command fails, it never goes on without it
 RUN_MAX = 180              # seconds a run has (plus its dialogs, plus the wait before a clear): what it starts gets no more
@@ -518,43 +520,96 @@ def cmd_copy(item_id, field="value", clear="45"):
     out({"ok": True, "title": it.get("title", ""), "field": field, "secret": secret, "clear": clear if secret else 0})
 
 
-def clipboard_start(limit):
-    """The first `limit` bytes on the clipboard, whatever its size, waiting 3 seconds at most.
-    None if it cannot be read."""
+def answer(args, limit, seconds=3):
+    """Starts a program and reads what it prints: `limit` bytes at most, for `seconds` at most (and no
+    longer than this run has left), then stops it with everything it started. Returns (True, output)
+    if it ended without an error, or printed as much as was asked for. Returns (False, the first 200
+    bytes of what it said on stderr) if it could not be started, did not finish in time or failed."""
     try:
-        p = subprocess.Popen(["wl-paste", "--no-newline"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             start_new_session=True)
     except OSError:
-        return None
-    fd, buf, deadline = p.stdout.fileno(), b"", time.monotonic() + 3
+        return False, b""
+    deadline = min(time.monotonic() + seconds, DEADLINE)
+
+    def ready(fd):
+        return select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]
+
+    fd, buf = p.stdout.fileno(), b""
     try:
         while len(buf) < limit:
-            if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
-                return None
+            if not ready(fd):
+                return False, b""
             chunk = os.read(fd, limit - len(buf))
             if not chunk:
                 break
             buf += chunk
-        return buf
+        else:
+            return True, buf  # as much as was asked for: how it goes on does not matter
+        try:
+            if p.wait(timeout=max(0, deadline - time.monotonic())) == 0:
+                return True, buf
+        except subprocess.TimeoutExpired:
+            return False, b""
+        return False, os.read(p.stderr.fileno(), 200) if ready(p.stderr.fileno()) else b""
     finally:
         stop(p)
+        p.stdout.close()
+        p.stderr.close()
 
 
 def cmd_clear(seconds):
+    """Clears a copied secret from the clipboard later, and only if the clipboard is seen to still
+    hold it. What was copied since belongs to someone else and stays. A clipboard that cannot be read
+    back (wl-paste fails or does not answer) is not known to hold the secret, so it is left alone too,
+    and a notification says so."""
     want, _, size = sys.stdin.read(200).partition(" ")
     time.sleep(min(int(seconds), CLEAR_MAX))
-    cur = clipboard_start(int(size) + 1)  # one byte more than the secret: anything longer is not it
-    # Only clear if the clipboard still holds the secret, not something copied since. A clipboard
-    # that cannot be read is cleared too, rather than maybe leaving the secret in it.
-    if cur is None or hashlib.sha256(cur).hexdigest() == want:
-        run(["wl-copy", "--clear"], 5, capture=False)
+    ok, cur = answer(["wl-paste", "--no-newline"], int(size) + 1)  # one byte more than the secret: anything longer is not it
+    if not ok:
+        if b"Nothing is copied" not in cur:  # wl-paste's words for an empty clipboard: nothing there to clear
+            notify("Notes", "Could not check the clipboard, so the copied secret was not cleared")
+        return
+    if not hmac.compare_digest(hashlib.sha256(cur).hexdigest(), want):
+        return
+    try:
+        cleared = run(["wl-copy", "--clear"], 5, capture=False).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        cleared = False
+    if not cleared:
+        notify("Notes", "Could not clear the copied secret from the clipboard")
+
+
+def active_window():
+    """The window Hyprland names as the active one, as (address, pid). None if there is none or it
+    cannot be told: hyprctl is missing, fails, does not answer in 3 seconds or says something else."""
+    ok, raw = answer(["hyprctl", "-j", "activewindow"], ASK_MAX)
+    if not ok or len(raw) >= ASK_MAX:
+        return None
+    try:
+        w = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(w, dict) or not isinstance(w.get("address"), str) or not re.fullmatch(r"0x[0-9a-fA-F]{1,16}", w["address"]):
+        return None
+    return w["address"], w["pid"] if isinstance(w.get("pid"), int) else None
 
 
 def cmd_type(item_id, field="value"):
+    """Types a note, but only if the window that is active when the panel hands over is still the
+    active one right before the typing starts. wtype cannot be told which window to type into: its
+    keys go to whatever has the keyboard. So the active window is noted first and asked for again
+    right before wtype is started; if it is not the same window then, or Hyprland does not say,
+    nothing is typed. That narrows the gap, it does not close it: what is left is in the README."""
     if not shutil.which("wtype"):
         raise VaultError("wtype is missing")
+    target = active_window()
+    if target is None:
+        raise VaultError("Couldn't tell which window is active, so nothing was typed")
     it, text, _ = take(item_id, field)
-    time.sleep(0.45)  # let the panel close and focus go back to the window
+    time.sleep(0.45)  # let the panel close and the keyboard go back to the window
+    if active_window() != target:
+        raise VaultError("The window changed, so nothing was typed")
     try:
         typed = run(["wtype", "-"], 60, data=text.encode(), capture=False).returncode == 0
     except subprocess.TimeoutExpired:

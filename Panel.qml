@@ -7,8 +7,9 @@ import qs.Commons as Commons
 import qs.Ui
 
 // Notes: the text, links, emails, passwords, logins and snippets you copy
-// every day. Click (or Enter) copies, Shift+Enter types it into the focused
-// window. scripts/notes keeps them AES-encrypted in
+// every day. Click (or Enter) copies, Shift+Enter types it into the window
+// that was active when the panel closed (scripts/notes checks that it still
+// is before typing). scripts/notes keeps them AES-encrypted in
 // ~/.local/share/omarchy-notes/vault.enc with the key in the login keyring;
 // secret values never reach this panel except when you reveal or edit one.
 Panel {

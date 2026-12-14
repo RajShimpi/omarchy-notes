@@ -13,15 +13,20 @@ Plugin id: `rajshimpi.notes`
   websites, groups and the first 240 characters of notes that are not secret.
   The vault takes up to 1000 notes (see [Limits](#limits)).
 - Click a note or press `Enter` to copy it. `Shift+Enter` (or Shift+click)
-  types it into the focused window instead.
+  types it instead, into the window that was active when you pressed it. If
+  another window is active half a second later, when the typing would start,
+  or Hyprland cannot say which window is, nothing is typed and Notes reports
+  an error.
 - Passwords and logins are always secret, and any other note can be marked
   secret. Secret values are masked; **Show** reveals one for 15 seconds.
 - A copied secret is marked sensitive (`wl-copy --sensitive`), so clipboard
   histories that honour that hint do not keep it, and it is cleared from the
-  clipboard after 45 seconds unless you copied something else meanwhile. (If
-  the clipboard cannot be read back at that moment, it is cleared anyway.)
-  Usernames and notes that are not secret are copied normally and are not
-  cleared.
+  clipboard after 45 seconds, but only if the clipboard is read back then and
+  still holds that secret. Something you copied meanwhile is left alone. If
+  the clipboard cannot be read back at that moment, it is left alone as well,
+  because it may hold something of yours by then, and a notification says
+  that the copied secret was not cleared. Usernames and notes that are not
+  secret are copied normally and are not cleared.
 - "Copied" is only reported when `wl-copy` succeeded, and a note that could
   not be typed is reported as an error.
 - Logins and links can be opened in the browser (`http`, `https` and `mailto`
@@ -44,7 +49,7 @@ Plugin id: `rajshimpi.notes`
 | Key | Action |
 | --- | --- |
 | `Enter`, `Ctrl+C` | Copy (the password, for a login) |
-| `Shift+Enter` | Type into the focused window |
+| `Shift+Enter` | Type into the active window (nothing is typed if another window became active) |
 | Up / Down, `Ctrl+K` / `Ctrl+J` | Select a note |
 | `Ctrl+U` | Copy the username |
 | `Ctrl+R` | Show or hide a secret |
@@ -123,7 +128,9 @@ omarchy bar move rajshimpi.notes --section left   # left, centerBegin, center, c
 - `python` 3 (standard library only) for `scripts/notes`
 - `openssl` for the vault
 - `libsecret` (`secret-tool`) and a running keyring such as `gnome-keyring`
-- `wl-clipboard` (a version with `wl-copy --sensitive`) to copy, `wtype` to type
+- `wl-clipboard` (a version with `wl-copy --sensitive`) to copy
+- `wtype` to type, and `hyprctl` (part of Hyprland) to check which window is
+  active before typing
 - `gnupg` and `zenity`, only for Backup and Import
 - `xdg-utils` to open websites, `omarchy-notification-send` for notifications
 - `coreutils` (`timeout`, for the time limit on notifications)
@@ -175,6 +182,7 @@ The plugin makes no network connections.
 | Backup passphrase | 1000 characters |
 | `vault.enc`, or a file given to Import | 32 MiB |
 | One answer from the helper to the panel | 4 MiB |
+| What `hyprctl` says about the active window | 1 MiB |
 
 A note over these limits is not saved, and the editor says which field is too
 long. The helper reads at most 32 MiB of a file and refuses a larger one, and
@@ -201,9 +209,10 @@ hold just the same when `scripts/notes` is run from a key binding or a script.
 - Every program the helper starts has a time limit, and never more than what
   is left of the run: the keyring 2 minutes (1 minute while the vault lock is
   held), `openssl` 30 seconds, `gpg` and `wtype` 1 minute, `wl-copy` 5 seconds,
-  reading the clipboard back 3 seconds, a notification 10 seconds, a dialog 5
-  minutes. When the time is up the program is killed, together with
-  everything in its process group; it cannot refuse.
+  reading the clipboard back 3 seconds, asking Hyprland for the active window
+  3 seconds, a notification 10 seconds, a dialog 5 minutes. When the time is
+  up the program is killed, together with everything in its process group; it
+  cannot refuse.
 - 15 seconds after a run's time is over, the kernel ends the helper itself,
   whatever it is doing: 195 seconds after it started for an ordinary command,
   495 for Export, 795 for Import and for the run that clears the clipboard.
@@ -240,6 +249,21 @@ hands a website to your browser.
 - Secret values are loaded into the panel only when you show or edit a note.
   Titles, usernames, websites, groups, link addresses and the first 240
   characters of other non-secret text are loaded when you open it.
+- The clipboard is cleared only after it was read back and still held the
+  copied secret. A few milliseconds pass between that check and the clearing;
+  something copied in exactly that moment is cleared with it.
+- Typing goes through a virtual keyboard (`wtype`). It cannot be aimed at a
+  window: the keys go to whatever has the keyboard at that instant. So Notes
+  asks Hyprland for the active window (its address and process) when you
+  press `Shift+Enter`, and again right before it starts `wtype`. If the
+  answer is not the same window, or is missing, or does not come within 3
+  seconds, nothing is typed. This does not cover everything: a few
+  milliseconds pass between the last check and the first key; a long text
+  takes a moment to type, and if the focus moves meanwhile the rest goes to
+  the new window; and Hyprland keeps naming the window underneath as active
+  while a launcher or a panel has the keyboard, so if you open one in that
+  half second, the text goes there. Where that matters, copy and paste
+  instead.
 - It is not a hardened password manager. Software running as your user can ask
   an unlocked keyring for the key, read the clipboard, or watch what is typed.
 - If the keyring entry is lost, the vault cannot be opened. Keep a backup. The
