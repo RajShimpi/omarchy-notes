@@ -4,7 +4,7 @@ The things you paste every day, in one Omarchy bar widget: text, links, email
 addresses, passwords, logins and code snippets, kept in an encrypted vault on
 your computer. Click one to copy it.
 
-Plugin id: `techspawn.notes`
+Plugin id: `rajshimpi.notes`
 
 ## What it does
 
@@ -61,8 +61,8 @@ it, middle-click to pin it.
 For your own keybindings:
 
 ```bash
-omarchy-shell techspawn.notes toggle
-omarchy-shell techspawn.notes-add add password   # text, link, email, password, login or code
+omarchy-shell rajshimpi.notes toggle
+omarchy-shell rajshimpi.notes-add add password   # text, link, email, password, login or code
 ```
 
 ## Install
@@ -77,7 +77,7 @@ another section when asked; [Settings](#settings) shows how to move it later.
 ## Remove
 
 ```bash
-omarchy plugin remove techspawn.notes
+omarchy plugin remove rajshimpi.notes
 ```
 
 This takes the widget and its settings off the bar and leaves your notes in
@@ -106,8 +106,8 @@ programs may use it, so it is left alone.
 | `notify` | `true` | Notify when something is copied. |
 
 ```bash
-omarchy bar set techspawn.notes clearSeconds 30 --json
-omarchy bar set techspawn.notes notify false --json
+omarchy bar set rajshimpi.notes clearSeconds 30 --json
+omarchy bar set rajshimpi.notes notify false --json
 ```
 
 Notifications never contain a note's title or contents.
@@ -115,7 +115,7 @@ Notifications never contain a note's title or contents.
 To move the widget to another section of the bar once it is there:
 
 ```bash
-omarchy bar move techspawn.notes --section left   # left, centerBegin, center, centerEnd, tray or right
+omarchy bar move rajshimpi.notes --section left   # left, centerBegin, center, centerEnd, tray or right
 ```
 
 ## Dependencies

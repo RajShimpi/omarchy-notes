@@ -13,8 +13,8 @@ import qs.Ui
 // secret values never reach this panel except when you reveal or edit one.
 Panel {
   id: root
-  moduleName: "techspawn.notes"
-  ipcTarget: "techspawn.notes"
+  moduleName: "rajshimpi.notes"
+  ipcTarget: "rajshimpi.notes"
   manageIpc: true
 
   readonly property string helper: decodeURIComponent(Qt.resolvedUrl("scripts/notes").toString().replace(/^file:\/\//, ""))
@@ -412,9 +412,9 @@ Panel {
   onQueryChanged: cursor = 0
   onFilterChanged: cursor = 0
 
-  // qs ipc call techspawn.notes-add add <type>   (type "" = text), for a keybinding.
+  // qs ipc call rajshimpi.notes-add add <type>   (type "" = text), for a keybinding.
   IpcHandler {
-    target: "techspawn.notes-add"
+    target: "rajshimpi.notes-add"
     function add(type: string): void {
       root.filter = root.kinds.some(function(k) { return k.value === type }) ? type : "all"
       root.openForm(null)

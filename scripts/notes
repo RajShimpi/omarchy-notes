@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Notes vault for the techspawn.notes bar widget: text, links, emails,
+"""Notes vault for the rajshimpi.notes bar widget: text, links, emails,
 passwords, logins and code snippets you copy every day.
 
   notes list                       -> {"ok", "items": [...], "total"}  (no secret values; texts as a preview)
