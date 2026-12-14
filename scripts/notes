@@ -7,7 +7,10 @@ passwords, logins and code snippets you copy every day.
   notes save                       (stdin = item JSON, no id = new) -> {"ok", "id"}
   notes delete <id> | pin <id>
   notes copy <id> [value|user|url] [clearSeconds]
-  notes type <id> [value|user]     (types it with wtype, if the active window stays the same; see cmd_type)
+  notes type <id> [value|user] [clearSeconds]
+                                   types a value that is not secret with wtype, if the active window stays
+                                   the same -> {"ok", "typed": true}. A secret value is never typed: it is
+                                   copied as by `copy` -> {"ok", "copied": true, "clear"} (see cmd_type)
   notes gen [length]               -> {"ok", "password"}
   notes secure                     only tightens file permissions (every command does that)
   notes export [file]              (passphrase from zenity, gpg AES256)
@@ -19,7 +22,9 @@ techspawn-notes). Secrets never go through argv or a child's environment: values
 and the key travel on pipes, so they don't show in ps. Copied secrets are marked
 sensitive, which both clipboard histories skip, and are cleared from the
 clipboard after a while, but only if the clipboard is then seen to still hold
-that secret: one that cannot be read back is left alone (see cmd_clear).
+that secret: one that cannot be read back is left alone (see cmd_clear). Secret
+values are never typed, by no command and for no caller: typing goes through a
+virtual keyboard, which cannot be aimed at a window (see cmd_type).
 
 Exits 0 when the command worked and 1 when it printed {"ok": false, ...}.
 
@@ -499,8 +504,9 @@ def take(item_id, field):
     return it, text, field == "value" and is_secret(it)
 
 
-def cmd_copy(item_id, field="value", clear="45"):
-    it, text, secret = take(item_id, field)
+def copy_out(it, text, secret, field, clear, **more):
+    """Puts a value on the clipboard and answers. A secret is marked sensitive and cleared later,
+    if the clipboard is then seen to still hold it (see cmd_clear)."""
     try:
         # wl-copy forks its server and returns once the clipboard is set.
         copied = run(["wl-copy"] + (["--sensitive"] if secret else []), 5, data=text.encode(), capture=False).returncode == 0
@@ -517,7 +523,12 @@ def cmd_copy(item_id, field="value", clear="45"):
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         p.stdin.write(("%s %d" % (hashlib.sha256(text.encode()).hexdigest(), len(text.encode()))).encode())
         p.stdin.close()
-    out({"ok": True, "title": it.get("title", ""), "field": field, "secret": secret, "clear": clear if secret else 0})
+    out({"ok": True, "title": it.get("title", ""), "field": field, "secret": secret, "clear": clear if secret else 0, **more})
+
+
+def cmd_copy(item_id, field="value", clear="45"):
+    it, text, secret = take(item_id, field)
+    copy_out(it, text, secret, field, clear)
 
 
 def answer(args, limit, seconds=3):
@@ -595,18 +606,31 @@ def active_window():
     return w["address"], w["pid"] if isinstance(w.get("pid"), int) else None
 
 
-def cmd_type(item_id, field="value"):
-    """Types a note, but only if the window that is active when the panel hands over is still the
-    active one right before the typing starts. wtype cannot be told which window to type into: its
-    keys go to whatever has the keyboard. So the active window is noted first and asked for again
-    right before wtype is started; if it is not the same window then, or Hyprland does not say,
-    nothing is typed. That narrows the gap, it does not close it: what is left is in the README."""
+def cmd_type(item_id, field="value", clear="45"):
+    """Types a value that is not secret. A secret value is never typed: it is copied instead.
+
+    wtype is a virtual keyboard. It cannot be told which window to type into: its keys go to whatever
+    has the keyboard at that instant, which may be a launcher or a panel that Hyprland does not report,
+    and the focus can move while it types. Nothing this helper can ask verifies where the keys land.
+    So the value of a password or a login, and the value of any note marked secret, is never handed
+    to wtype, whoever asks (the panel, a key binding, a script). Asked to type one, this does what
+    `copy` does (sensitive, cleared later) and answers "copied": true, so the caller can say that it
+    has to be pasted. Whether a value is secret is only known once the vault is open, so that is where
+    it is decided; wtype is started after that point and only for a value that is not secret.
+
+    A value that is not secret (a plain note, a username) is typed, but only if the window that is
+    active when the panel hands over is still the active one right before the typing starts: it is
+    noted first and asked for again right before wtype is started, and if it is not the same window
+    then, or Hyprland does not say, nothing is typed. That narrows the gap, it does not close it:
+    what is left is in the README."""
+    target = active_window()  # first of all: opening the vault can take a while (a keyring prompt)
+    it, text, secret = take(item_id, field)
+    if secret:
+        return copy_out(it, text, secret, field, clear, copied=True)
     if not shutil.which("wtype"):
         raise VaultError("wtype is missing")
-    target = active_window()
     if target is None:
         raise VaultError("Couldn't tell which window is active, so nothing was typed")
-    it, text, _ = take(item_id, field)
     time.sleep(0.45)  # let the panel close and the keyboard go back to the window
     if active_window() != target:
         raise VaultError("The window changed, so nothing was typed")
@@ -616,7 +640,7 @@ def cmd_type(item_id, field="value"):
         typed = False
     if not typed:
         raise VaultError("Couldn't type it: wtype failed")
-    out({"ok": True, "title": it.get("title", "")})
+    out({"ok": True, "typed": True, "title": it.get("title", "")})
 
 
 def gen_password(length=20):

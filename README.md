@@ -13,10 +13,15 @@ Plugin id: `rajshimpi.notes`
   websites, groups and the first 240 characters of notes that are not secret.
   The vault takes up to 1000 notes (see [Limits](#limits)).
 - Click a note or press `Enter` to copy it. `Shift+Enter` (or Shift+click)
-  types it instead, into the window that was active when you pressed it. If
-  another window is active half a second later, when the typing would start,
-  or Hyprland cannot say which window is, nothing is typed and Notes reports
-  an error.
+  types a note that is not secret instead, into the window that was active
+  when you pressed it. If another window is active half a second later, when
+  the typing would start, or Hyprland cannot say which window is, nothing is
+  typed and Notes reports an error.
+- Secrets are never typed. For a password, the password of a login, or a note
+  marked secret, `Shift+Enter` copies it the way `Enter` does and a
+  notification says "Secrets are not typed. Copied instead: paste it where
+  you want it." Typing goes through a virtual keyboard, which cannot be aimed
+  at a window, so only pasting puts a secret where you decide.
 - Passwords and logins are always secret, and any other note can be marked
   secret. Secret values are masked; **Show** reveals one for 15 seconds.
 - A copied secret is marked sensitive (`wl-copy --sensitive`), so clipboard
@@ -49,7 +54,7 @@ Plugin id: `rajshimpi.notes`
 | Key | Action |
 | --- | --- |
 | `Enter`, `Ctrl+C` | Copy (the password, for a login) |
-| `Shift+Enter` | Type into the active window (nothing is typed if another window became active) |
+| `Shift+Enter` | Type a note that is not secret into the active window (nothing is typed if another window became active). A secret is copied instead, for you to paste |
 | Up / Down, `Ctrl+K` / `Ctrl+J` | Select a note |
 | `Ctrl+U` | Copy the username |
 | `Ctrl+R` | Show or hide a secret |
@@ -129,8 +134,9 @@ omarchy bar move rajshimpi.notes --section left   # left, centerBegin, center, c
 - `openssl` for the vault
 - `libsecret` (`secret-tool`) and a running keyring such as `gnome-keyring`
 - `wl-clipboard` (a version with `wl-copy --sensitive`) to copy
-- `wtype` to type, and `hyprctl` (part of Hyprland) to check which window is
-  active before typing
+- `wtype`, only to type notes that are not secret, and `hyprctl` (part of
+  Hyprland) to check which window is active before typing. Secrets are never
+  given to `wtype`
 - `gnupg` and `zenity`, only for Backup and Import
 - `xdg-utils` to open websites, `omarchy-notification-send` for notifications
 - `coreutils` (`timeout`, for the time limit on notifications)
@@ -192,8 +198,9 @@ above and its text as a 240-character preview (a link keeps its address); a
 whole note is fetched only to show or edit it.
 
 Version 1.1.0 had no limits. A vault it wrote still opens, up to 32 MiB. Notes
-over a limit can still be copied, typed and backed up, and shown or edited as
-long as one fits into a 4 MiB answer (to save it again it has to be shortened).
+over a limit can still be copied, typed (if not secret) and backed up, and
+shown or edited as long as one fits into a 4 MiB answer (to save it again it
+has to be shortened).
 If there are more than 1000 notes, or the list would not fit into one answer,
 the panel lists the pinned first, then the most recently used, as many as fit,
 and says how many of how many it shows.
@@ -252,18 +259,25 @@ hands a website to your browser.
 - The clipboard is cleared only after it was read back and still held the
   copied secret. A few milliseconds pass between that check and the clearing;
   something copied in exactly that moment is cleared with it.
-- Typing goes through a virtual keyboard (`wtype`). It cannot be aimed at a
-  window: the keys go to whatever has the keyboard at that instant. So Notes
-  asks Hyprland for the active window (its address and process) when you
-  press `Shift+Enter`, and again right before it starts `wtype`. If the
+- Passwords, the passwords of logins and notes marked secret are never typed,
+  only copied for you to paste. Typing goes through a virtual keyboard
+  (`wtype`), and a virtual keyboard cannot be aimed at a window: the keys go
+  to whatever has the keyboard at that instant, and nothing Notes can ask
+  verifies where they land. The helper enforces this itself:
+  `scripts/notes type` on a secret value copies it (sensitive, cleared later,
+  as `copy` does), answers `"copied": true` and never starts `wtype`, whether
+  the panel, a key binding or a script asked.
+- What is not secret (a plain note, the username of a login) can be typed.
+  Notes asks Hyprland for the active window (its address and process) when
+  you press `Shift+Enter`, and again right before it starts `wtype`. If the
   answer is not the same window, or is missing, or does not come within 3
   seconds, nothing is typed. This does not cover everything: a few
   milliseconds pass between the last check and the first key; a long text
   takes a moment to type, and if the focus moves meanwhile the rest goes to
   the new window; and Hyprland keeps naming the window underneath as active
   while a launcher or a panel has the keyboard, so if you open one in that
-  half second, the text goes there. Where that matters, copy and paste
-  instead.
+  half second, the text goes there. Mark a note secret if it must not be
+  typed anywhere by mistake.
 - It is not a hardened password manager. Software running as your user can ask
   an unlocked keyring for the key, read the clipboard, or watch what is typed.
 - If the keyring entry is lost, the vault cannot be opened. Keep a backup. The

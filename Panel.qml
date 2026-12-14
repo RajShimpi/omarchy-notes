@@ -7,9 +7,10 @@ import qs.Commons as Commons
 import qs.Ui
 
 // Notes: the text, links, emails, passwords, logins and snippets you copy
-// every day. Click (or Enter) copies, Shift+Enter types it into the window
-// that was active when the panel closed (scripts/notes checks that it still
-// is before typing). scripts/notes keeps them AES-encrypted in
+// every day. Click (or Enter) copies. Shift+Enter types a note that is not
+// secret into the window that was active when the panel closed (scripts/notes
+// checks that it still is before typing); a secret is never typed, it is
+// copied for you to paste. scripts/notes keeps them AES-encrypted in
 // ~/.local/share/omarchy-notes/vault.enc with the key in the login keyring;
 // secret values never reach this panel except when you reveal or edit one.
 Panel {
@@ -167,8 +168,15 @@ Panel {
     })) refreshAgain = true
   }
 
-  function notify(title, body) {
-    if (notifyOnCopy) Quickshell.execDetached(["timeout", "--kill-after=2", "10", "omarchy-notification-send", "-g", "󰆏", title, body])
+  function tell(title, body) {
+    Quickshell.execDetached(["timeout", "--kill-after=2", "10", "omarchy-notification-send", "-g", "󰆏", title, body])
+  }
+  function notify(title, body) { if (notifyOnCopy) tell(title, body) }
+  // Shown whatever the "notify" setting says: it is not a confirmation, it says that what was
+  // asked for (typing) did not happen and what to do instead.
+  function tellPaste(clear) {
+    var clears = Math.round(Number(clear)) || 0
+    tell("Secrets are not typed", "Copied instead: paste it where you want it." + (clears > 0 ? " Clears in " + clears + " s" : ""))
   }
 
   // Only web and mail addresses are opened; a bare host gets https://.
@@ -180,7 +188,7 @@ Panel {
     return "https://" + u
   }
 
-  function copy(it, field) {
+  function copy(it, field, insteadOfTyping) {
     if (!it) return
     field = field || (it.hasValue ? "value" : "user")
     call(actProc, ["copy", it.id, field, String(root.clearSeconds)], function(d) {
@@ -188,15 +196,24 @@ Panel {
       var what = field === "user" ? "Username copied" : it.type === "login" || it.type === "password" ? "Password copied" : d.secret ? "Secret copied" : "Copied"
       // No title or value here: notification text shows in the process list.
       var clears = Math.round(Number(d.clear)) || 0
-      root.notify(what, clears > 0 ? "Clears in " + clears + " s" : "")
+      if (insteadOfTyping) root.tellPaste(d.clear)
+      else root.notify(what, clears > 0 ? "Clears in " + clears + " s" : "")
       root.close()
     })
   }
 
+  // Secret values are never typed: a virtual keyboard cannot be aimed at a window. Asked to type
+  // one, the panel copies it and says that it has to be pasted. The helper has the last word (it
+  // refuses to type a secret whoever asks, and copies it instead): its "copied" answer covers a
+  // note that became secret after this list was loaded.
   function typeIt(it, field) {
     if (!it) return
+    field = field || (it.hasValue ? "value" : "user")
+    if (field === "value" && it.secret) { copy(it, field, true); return }
     root.close()
-    call(actProc, ["type", it.id, field || (it.hasValue ? "value" : "user")])
+    call(actProc, ["type", it.id, field, String(root.clearSeconds)], function(d) {
+      if (d.ok && d.copied) root.tellPaste(d.clear)
+    })
   }
 
   function openUrl(it) {
@@ -774,7 +791,7 @@ Panel {
           anchors.rightMargin: Style.space(8)
           anchors.verticalCenter: parent.verticalCenter
           wrapMode: Text.Wrap
-          text: "Enter copy · ⇧Enter type · ^U user · ^R show · ^O open · ^E edit · ^P pin"
+          text: "Enter copy · ⇧Enter type (secrets are copied) · ^U user · ^R show · ^O open · ^E edit · ^P pin"
           color: root.dim
           font.family: root.font
           font.pixelSize: Style.font.caption
